@@ -1,3 +1,3 @@
-# Prerequisite xnu-12377 patches applied before os:patches/xnu/series
-sheng-platform-power.patch
-native-smp-secondary.patch
+# Post-OS xnu-12377 board patches for vivo Pad3 Pro (dpd2329 / MT8796 / arm64e 4 KiB)
+dpd2329-arm64e-4k-bringup.patch
+dpd2329-mt6989-wdt-pstore.patch

@@ -1,0 +1,146 @@
+From: dpd2329 bringup
+Subject: vivo Pad3 Pro (MT8796/MT6989): ramoops pmsg console mirror + hardware WDT takeover
+
+Mirrors XNU console output into Android ramoops pmsg (0x48160000, 64 KiB) so
+early XNU boot logs are readable from /sys/fs/pstore/pmsg-ramoops-0 after reset,
+and takes over feeding the MT6989 RGU/WDT (0x1C00B000) once per second after
+DarwinBoot calls ExitBootServices().
+
+diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
+index 8d2f41c..d9e2a11 100644
+--- a/osfmk/console/serial_console.c
++++ b/osfmk/console/serial_console.c
+@@ -141,6 +141,51 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+ extern bool console_mirror;
+ bool console_mirror = false;
+ 
++/* vivo Pad3 Pro ramoops pmsg ring at 0x48160000 (size 0x10000). */
++#define DPD2329_PSTORE_PMSG_SIZE 0x10000U
++#define DPD2329_PSTORE_SIG       0x43474244U
++
++struct dpd2329_pstore_buf {
++	volatile uint32_t sig;
++	volatile int32_t  start;
++	volatile int32_t  size;
++	volatile uint8_t  data[];
++};
++
++static struct dpd2329_pstore_buf *dpd2329_pstore = NULL;
++
++void dpd2329_pstore_attach(void *va);
++void
++dpd2329_pstore_attach(void *va)
++{
++	dpd2329_pstore = (struct dpd2329_pstore_buf *)va;
++}
++
++void dpd2329_pstore_putc(char c);
++void
++dpd2329_pstore_putc(char c)
++{
++	struct dpd2329_pstore_buf *buf = dpd2329_pstore;
++	if (buf == NULL) {
++		return;
++	}
++	const uint32_t cap = DPD2329_PSTORE_PMSG_SIZE - (uint32_t)sizeof(*buf);
++	if (buf->sig != DPD2329_PSTORE_SIG ||
++	    buf->size < 0 || (uint32_t)buf->size > cap ||
++	    buf->start < 0 || (uint32_t)buf->start >= cap) {
++		buf->sig   = DPD2329_PSTORE_SIG;
++		buf->start = 0;
++		buf->size  = 0;
++	}
++	uint32_t pos = (uint32_t)buf->start;
++	buf->data[pos] = (uint8_t)c;
++	buf->start = (int32_t)((pos + 1U) % cap);
++	if ((uint32_t)buf->size < cap) {
++		buf->size = buf->size + 1;
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++}
++
+ LCK_GRP_DECLARE(console_lck_grp, "console");
+ 
+ /* If the NMI string is entered into the console, the system will enter the debugger. */
+@@ -267,6 +312,7 @@ cnputc_locked(char c, boolean_t poll)
+ 	}
+ 
+ 	cons_ops[idx].putc(c, poll);
++	dpd2329_pstore_putc(c);
+ 	if (console_mirror) {
+ 		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
+ 	}
+diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
+index 045bee8..d329a01 100644
+--- a/osfmk/kern/startup.c
++++ b/osfmk/kern/startup.c
+@@ -221,4 +221,59 @@ TUNABLE(int, serverperfmode, "serverperfmode", 0);
+ 
++#if defined(__arm64__)
++#include <arm/io_map_entries.h>
++#define DPD2329_WDT_PHYS    0x1C00B000ULL
++#define DPD2329_PSTORE_PHYS 0x48160000ULL
++#define DPD2329_PSTORE_SIZE 0x00010000ULL
++
++extern void dpd2329_pstore_attach(void *va);
++extern void dpd2329_pstore_putc(char c);
++
++static volatile uint32_t *dpd2329_wdt = NULL;
++static thread_call_data_t dpd2329_wdt_call;
++static int dpd2329_health_inited = 0;
++
++static void
++dpd2329_pstore_puts(const char *s)
++{
++	while (*s) {
++		dpd2329_pstore_putc(*s++);
++	}
++}
++
++static void
++dpd2329_wdt_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
++{
++	if (dpd2329_wdt != NULL && (dpd2329_wdt[0] & 1U)) {
++		dpd2329_wdt[2] = 0x1971U;
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	uint64_t deadline = 0;
++	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	thread_call_enter_delayed(&dpd2329_wdt_call, deadline);
++}
++
++static void
++dpd2329_health_start(void)
++{
++	if (dpd2329_health_inited) {
++		return;
++	}
++	dpd2329_health_inited = 1;
++	vm_offset_t pstore_va = ml_io_map((vm_offset_t)DPD2329_PSTORE_PHYS, (vm_size_t)DPD2329_PSTORE_SIZE);
++	if (pstore_va != 0) {
++		dpd2329_pstore_attach((void *)pstore_va);
++		dpd2329_pstore_puts("\nDPD2329-XNU: pstore+WDT takeover active\n");
++	}
++	dpd2329_wdt = (volatile uint32_t *)ml_io_map((vm_offset_t)DPD2329_WDT_PHYS, PAGE_SIZE);
++	if (dpd2329_wdt != NULL && (dpd2329_wdt[0] & 1U)) {
++		dpd2329_wdt[2] = 0x1971U;
++		__asm__ volatile ("dsb sy" ::: "memory");
++	}
++	thread_call_setup(&dpd2329_wdt_call, dpd2329_wdt_tick, NULL);
++	dpd2329_wdt_tick(NULL, NULL);
++}
++#endif /* defined(__arm64__) */
++
+ static inline void
+ kernel_bootstrap_log(const char *message)
+ {
+@@ -758,6 +813,9 @@ kernel_bootstrap_thread(void)
+ 	kernel_bootstrap_thread_log("clock_service_create");
+ 	clock_service_create();
+ 	boot_progress_start();
++#if defined(__arm64__)
++	dpd2329_health_start();
++#endif
+ 
+ 	/*
+ 	 *	Create the device service.
