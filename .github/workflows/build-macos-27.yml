@@ -62,8 +62,12 @@ jobs:
           if [ -d "$(brew --prefix rustup)/bin" ]; then
             echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
           fi
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+          xcrun --sdk macosx --show-sdk-version
+          df -h "$GITHUB_WORKSPACE"
 
-      - name: Configure dpd2329 macOS 27.3
+      - name: Configure and fetch dpd2329 macOS 27.3
         working-directory: unixnu
         env:
           GITHUB_TOKEN: ${{ github.token }}
@@ -78,13 +82,25 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
         run: |
           ./unixnu build kernel --os macos-27
+          ls -lh out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/kernel/ || true
 
-      - name: Upload kernel build logs
+      - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
           name: dpd2329-macos27-logs-${{ github.run_attempt }}
           path: |
             unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/logs/*.log
+            unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/kernel/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload built kernel (private repo artifact)
+        if: success()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dpd2329-macos27-kernel-${{ github.run_attempt }}
+          path: |
+            unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/kernel/kernel.macho
           if-no-files-found: warn
           retention-days: 7
