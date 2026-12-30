@@ -663,9 +663,15 @@ struct MtkUfsHost {
     }
     hostBytes = (kUcdOffset + nutrs * kUcdStride + 4095U) & ~4095U;
     hostMem = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, hostBytes, 4096);
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) |
+            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        hostBytes, 4096);
     dataMem = IOBufferMemoryDescriptor::inTaskWithOptions(
-        kernel_task, kIODirectionInOut | kIOMemoryPhysicallyContiguous, kDataBytes, 4096);
+        kernel_task,
+        static_cast<IOOptionBits>(kIODirectionInOut) |
+            static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
+        kDataBytes, 4096);
     if (!hostMem || !dataMem) {
       return false;
     }
@@ -834,7 +840,7 @@ struct MtkUfsHost {
     ocsVal = *reinterpret_cast<const volatile uint32_t *>(utrd + 8) & kOcsMask;
     if (ocs) *ocs = ocsVal;
     if (fatal || !done) {
-      dpd2329_ufs_errors++;
+      dpd2329_ufs_errors = dpd2329_ufs_errors + 1;
       utpReady = false;
       ufslog("DPD2329-UFS: UTP tag %u failed done=%d fatal=0x%08x ocs=0x%x IS=0x%08x\n",
              tag, done ? 1 : 0, fatal, ocsVal, readReg(ufs, kIs));
@@ -990,7 +996,7 @@ struct MtkUfsHost {
     }
     const uint8_t *rsp = ucd + kUpiuResponseOffset;
     if (rsp[0] != 0x21 || rsp[2] != kUserLun || rsp[3] != tag || rsp[6] != 0 || rsp[7] != 0) {
-      dpd2329_ufs_errors++;
+      dpd2329_ufs_errors = dpd2329_ufs_errors + 1;
       ufslog("DPD2329-UFS: READ(10) lba=%llu blocks=%u rsp=%02x scsi=%02x\n",
              static_cast<unsigned long long>(lba), blocks, rsp[6], rsp[7]);
       return false;
@@ -998,7 +1004,7 @@ struct MtkUfsHost {
     if (out) {
       memmove(out, dataPtr, bytes);
     }
-    dpd2329_ufs_reads++;
+    dpd2329_ufs_reads = dpd2329_ufs_reads + 1;
     return true;
   }
 
@@ -1394,7 +1400,7 @@ extern "C" bool dpd2329_ufs_bringup_and_publish(IOService *provider) {
       continue;
     }
     dev->configureWindow(gHost.windows[i].name, gHost.windows[i].baseLba, gHost.windows[i].blocks);
-    if (!dev->init() || !dev->attach(provider) || !dev->start(provider)) {
+    if (!dev->init(nullptr) || !dev->attach(provider) || !dev->start(provider)) {
       ufslog("DPD2329-UFS: start failed for %s\n", gHost.windows[i].name);
       dev->release();
       continue;
