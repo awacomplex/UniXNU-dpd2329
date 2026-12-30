@@ -17,7 +17,6 @@ include = [
   "ArmDTPlatform",
   "ArmCpu",
   "SoftwareAES",
-  "RamBlock",
   "AppleKeyStoreState",
   "VerifiedRoot",
   "XnuPrelink",
@@ -47,8 +46,8 @@ archives = [
   "component:ArmCpu",
   "component:SoftwareAES",
   "build-libpthread-kernel.py",
-  "component:RamBlock",
   "component:AppleKeyStoreState",
+  "device:scripts/build-dpd2329-board-hooks.py",
 ]
 
 [firmware]
