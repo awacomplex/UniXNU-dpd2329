@@ -67,11 +67,11 @@ SHIP_MODE = "FALSE"
 
 [payload]
 volume = "UNIXNU"
-size_mib = 200
+size_mib = 160
 loader = "firmware"
 title = "vivo Pad3 Pro macOS 27.3"
 dram_size = "0x200000000"
-panic_screen = true
+panic_screen = false
 timeout = 3
 kernel_args = [
   "-v",
@@ -85,15 +85,6 @@ kernel_args = [
   "apfs-boot-shim=1",
   "acm_fastsim=1",
   "aks=1",
-  "offline-legacy-register=1",
-  "offline-legacy-gop=1",
-  "offline-legacy-unit-scale=2",
-  "offline-legacy-pm=1",
-  "offline-legacy-validate=1",
-  "offline-legacy-transfer=1",
-  "offline-legacy-phase=4",
-  "offline-mobile-graphics-load=1",
-  "offline-mobile-graphics-client=1",
   "uefi-watchdog=1",
 ]
 

@@ -84,6 +84,16 @@ jobs:
           ./unixnu build kernel --os macos-27
           ls -lh out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/kernel/ || true
 
+      - name: Build minimal bring-up FAT32 payload (kernel + ADT)
+        if: success()
+        continue-on-error: true
+        working-directory: unixnu
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu build payload --os macos-27 --unique-chip-id 0x2329000000000001
+          ls -lh out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/payload/ || true
+
       - name: Upload build logs
         if: always()
         uses: actions/upload-artifact@v4
@@ -92,15 +102,17 @@ jobs:
           path: |
             unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/logs/*.log
             unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/kernel/*.log
+            unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/payload/payload.json
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Upload built kernel (private repo artifact)
+      - name: Upload built kernel and payload (private repo artifact)
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: dpd2329-macos27-kernel-${{ github.run_attempt }}
           path: |
             unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/kernel/kernel.macho
+            unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/payload/payload.img
           if-no-files-found: warn
           retention-days: 7
