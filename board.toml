@@ -29,10 +29,10 @@ source = "device:dts/dpd2329.dts"
 include_dirs = ["soc:dts"]
 
 [userdata]
-# Placeholder geometry; actual storage partition will be bound only AFTER UEFI + PAC bring-up succeeds.
-# Do NOT flash userdata over existing Android (sdc91) or Ubuntu (sdc94)!
-first_lba = 0
-last_lba = 0
+# User-approved macOS 27.3 root partition: /dev/block/sdc94 ("ubuntu", 64.000 GiB exact).
+# Android 16 Slot _a and userdata (sdc91) remain 100% untouched.
+first_lba = 14453752
+last_lba = 31230967
 lba_bytes = 4096
 
 [kernel]
@@ -48,6 +48,7 @@ archives = [
   "build-libpthread-kernel.py",
   "component:AppleKeyStoreState",
   "device:scripts/build-dpd2329-board-hooks.py",
+  "device:scripts/build-dpd2329-ufs.py",
 ]
 
 [firmware]
@@ -86,6 +87,8 @@ kernel_args = [
   "acm_fastsim=1",
   "aks=1",
   "uefi-watchdog=1",
+  "dpd2329-ufs=1",
+  "dpd2329-wdt-max=0",
 ]
 
 [payload.adt]
@@ -114,7 +117,7 @@ artwork-display-gamut = "sRGB"
 [adt.defaults.u32]
 sleep-disabled = 1
 vmm-present = 1
-kern.maxvnodes = 32768
+"kern.maxvnodes" = 32768
 
 [adt.chosen.u32]
 kernel-ctrr-to-be-enabled = 0

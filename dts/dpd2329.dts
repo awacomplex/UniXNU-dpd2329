@@ -1,5 +1,5 @@
 /dts-v1/;
-#include "mt6989.dtsi"
+/include/ "mt6989.dtsi"
 
 / {
     model = "vivo Pad3 Pro (DPD2329 / PA2473 / MT8796)";
@@ -11,6 +11,10 @@
     };
 
     chosen {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
         framebuffer@f84cf000 {
             compatible = "simple-framebuffer";
             reg = <0 0xf84cf000 0 0x07b30000>;
@@ -56,4 +60,10 @@
             status = "okay";
         };
     };
+};
+
+&gic {
+    /* Remove Linux KVM VGIC maintenance interrupt + self-parent so XNU IODTMapInterruptsSharing does not call IODTGetICellCounts(NULL). */
+    /delete-property/ interrupts;
+    /delete-property/ interrupt-parent;
 };

@@ -1,16 +1,18 @@
 From: dpd2329 bringup
-Subject: vivo Pad3 Pro (MT8796/MT6989): ramoops pmsg console mirror + hardware WDT takeover
+Subject: vivo Pad3 Pro (MT8796/MT6989): ramoops pmsg console mirror, live FB D-cache flush, and hardware WDT takeover
 
 Mirrors XNU console output into Android ramoops pmsg (0x48160000, 64 KiB) so
 early XNU boot logs are readable from /sys/fs/pstore/pmsg-ramoops-0 after reset,
-and takes over feeding the MT6989 RGU/WDT (0x1C00B000) once per second after
-DarwinBoot calls ExitBootServices().
+exports dpd2329_pstore_puts() for board drivers, periodically cleans the XNU
+video console framebuffer D-cache (dc cvac) so vc-text=1 renders live on the
+MT6989 dual-DSI panel, and takes over feeding the MT6989 RGU/WDT (0x1C00B000).
+Supports optional boot-arg dpd2329-wdt-max=N (0 = feed forever).
 
 diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
-index 8d2f41c..d9e2a11 100644
+index 8d2f41c..f12a8b1 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -141,6 +141,51 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+@@ -141,6 +141,58 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
  extern bool console_mirror;
  bool console_mirror = false;
  
@@ -59,10 +61,22 @@ index 8d2f41c..d9e2a11 100644
 +	__asm__ volatile ("dsb sy" ::: "memory");
 +}
 +
++void dpd2329_pstore_puts(const char *s);
++void
++dpd2329_pstore_puts(const char *s)
++{
++	if (s == NULL) {
++		return;
++	}
++	while (*s != '\0') {
++		dpd2329_pstore_putc(*s++);
++	}
++}
++
  LCK_GRP_DECLARE(console_lck_grp, "console");
  
  /* If the NMI string is entered into the console, the system will enter the debugger. */
-@@ -267,6 +312,7 @@ cnputc_locked(char c, boolean_t poll)
+@@ -267,6 +319,7 @@ cnputc_locked(char c, boolean_t poll)
  	}
  
  	cons_ops[idx].putc(c, poll);
@@ -70,11 +84,51 @@ index 8d2f41c..d9e2a11 100644
  	if (console_mirror) {
  		cons_ops[idx == SERIAL_CONS_OPS ? VC_CONS_OPS : SERIAL_CONS_OPS].putc(c, poll);
  	}
+diff --git a/osfmk/console/video_console.c b/osfmk/console/video_console.c
+index 15b59643..e2d4c811 100644
+--- a/osfmk/console/video_console.c
++++ b/osfmk/console/video_console.c
+@@ -2898,6 +2898,17 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 			vinfo = new_vinfo;
+ 		}
+ 
++#if defined(__arm64__)
++		{
++			extern void dpd2329_fb_bind(unsigned long va, unsigned long bytes);
++			unsigned long fb_bytes = (unsigned long)vinfo.v_rowbytes * (unsigned long)vinfo.v_height;
++			if (vinfo.v_baseaddr != 0 && fb_bytes > 0 && fb_bytes <= (32UL * 1024UL * 1024UL)) {
++				dpd2329_fb_bind((unsigned long)vinfo.v_baseaddr, fb_bytes);
++			} else {
++				dpd2329_fb_bind(0, 0);
++			}
++		}
++#endif
+ 		boot_progress_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
+ 		    vinfo.v_rowbytes, vinfo.v_depth);
+ 
+@@ -3055,6 +3066,17 @@ initialize_screen(PE_Video * boot_vinfo, unsigned int op)
+ 	}
+ 
+ 	/* Console initialization/acquisition may clear the existing mapping. */
++#if defined(__arm64__)
++	{
++		extern void dpd2329_fb_bind(unsigned long va, unsigned long bytes);
++		unsigned long fb_bytes = (unsigned long)vinfo.v_rowbytes * (unsigned long)vinfo.v_height;
++		if (vinfo.v_baseaddr != 0 && fb_bytes > 0 && fb_bytes <= (32UL * 1024UL * 1024UL)) {
++			dpd2329_fb_bind((unsigned long)vinfo.v_baseaddr, fb_bytes);
++		} else {
++			dpd2329_fb_bind(0, 0);
++		}
++	}
++#endif
+ 	boot_progress_bind(vinfo.v_baseaddr, vinfo.v_width, vinfo.v_height,
+ 	    vinfo.v_rowbytes, vinfo.v_depth);
+ }
 diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
-index 045bee8..d329a01 100644
+index 045bee8..f5c8e12 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -221,4 +221,59 @@ TUNABLE(int, serverperfmode, "serverperfmode", 0);
+@@ -221,4 +221,88 @@ TUNABLE(int, serverperfmode, "serverperfmode", 0);
  
 +#if defined(__arm64__)
 +#include <machine/machine_routines.h>
@@ -84,28 +138,60 @@ index 045bee8..d329a01 100644
 +
 +extern void dpd2329_pstore_attach(void *va);
 +extern void dpd2329_pstore_putc(char c);
++extern void dpd2329_pstore_puts(const char *s);
 +
 +static volatile uint32_t *dpd2329_wdt = NULL;
 +static thread_call_data_t dpd2329_wdt_call;
 +static int dpd2329_health_inited = 0;
++static uint32_t dpd2329_wdt_ticks = 0;
++static uint32_t dpd2329_wdt_max_ticks = 0;
 +
-+static void
-+dpd2329_pstore_puts(const char *s)
++static volatile unsigned long dpd2329_fb_va = 0;
++static volatile unsigned long dpd2329_fb_bytes = 0;
++
++void dpd2329_fb_bind(unsigned long va, unsigned long bytes);
++void
++dpd2329_fb_bind(unsigned long va, unsigned long bytes)
 +{
-+	while (*s) {
-+		dpd2329_pstore_putc(*s++);
++	dpd2329_fb_va = 0;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	dpd2329_fb_bytes = bytes;
++	__asm__ volatile ("dmb ish" ::: "memory");
++	dpd2329_fb_va = va;
++}
++
++void dpd2329_fb_flush(void);
++void
++dpd2329_fb_flush(void)
++{
++	unsigned long va = dpd2329_fb_va;
++	unsigned long bytes = dpd2329_fb_bytes;
++	if (va == 0 || bytes == 0 || bytes > (32UL * 1024UL * 1024UL)) {
++		return;
 +	}
++	uintptr_t addr = (uintptr_t)va & ~(uintptr_t)63UL;
++	uintptr_t end = (uintptr_t)va + (uintptr_t)bytes;
++	for (; addr < end; addr += 64UL) {
++		__asm__ volatile ("dc cvac, %0" :: "r"(addr) : "memory");
++	}
++	__asm__ volatile ("dsb sy" ::: "memory");
 +}
 +
 +static void
 +dpd2329_wdt_tick(__unused thread_call_param_t p0, __unused thread_call_param_t p1)
 +{
++	dpd2329_fb_flush();
++	dpd2329_wdt_ticks++;
++	if (dpd2329_wdt_max_ticks != 0 && dpd2329_wdt_ticks > dpd2329_wdt_max_ticks) {
++		dpd2329_pstore_puts("\nDPD2329-XNU: wdt-max reached, letting RGU reset\n");
++		return;
++	}
 +	if (dpd2329_wdt != NULL && (dpd2329_wdt[0] & 1U)) {
 +		dpd2329_wdt[2] = 0x1971U;
 +		__asm__ volatile ("dsb sy" ::: "memory");
 +	}
 +	uint64_t deadline = 0;
-+	clock_interval_to_deadline(1, NSEC_PER_SEC, &deadline);
++	clock_interval_to_deadline(500, NSEC_PER_MSEC, &deadline);
 +	thread_call_enter_delayed(&dpd2329_wdt_call, deadline);
 +}
 +
@@ -116,10 +202,11 @@ index 045bee8..d329a01 100644
 +		return;
 +	}
 +	dpd2329_health_inited = 1;
++	PE_parse_boot_argn("dpd2329-wdt-max", &dpd2329_wdt_max_ticks, sizeof(dpd2329_wdt_max_ticks));
 +	vm_offset_t pstore_va = ml_io_map((vm_offset_t)DPD2329_PSTORE_PHYS, (vm_size_t)DPD2329_PSTORE_SIZE);
 +	if (pstore_va != 0) {
 +		dpd2329_pstore_attach((void *)pstore_va);
-+		dpd2329_pstore_puts("\nDPD2329-XNU: pstore+WDT takeover active\n");
++		dpd2329_pstore_puts("\nDPD2329-XNU: pstore+WDT+fbflush active\n");
 +	}
 +	dpd2329_wdt = (volatile uint32_t *)ml_io_map((vm_offset_t)DPD2329_WDT_PHYS, PAGE_SIZE);
 +	if (dpd2329_wdt != NULL && (dpd2329_wdt[0] & 1U)) {
@@ -134,7 +221,7 @@ index 045bee8..d329a01 100644
  static inline void
  kernel_bootstrap_log(const char *message)
  {
-@@ -758,6 +813,9 @@ kernel_bootstrap_thread(void)
+@@ -758,6 +842,9 @@ kernel_bootstrap_thread(void)
  	kernel_bootstrap_thread_log("clock_service_create");
  	clock_service_create();
  	boot_progress_start();
