@@ -12,7 +12,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 8d2f41c..f12a8b1 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -141,6 +141,58 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+@@ -141,6 +141,63 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
  extern bool console_mirror;
  bool console_mirror = false;
  
@@ -76,7 +76,7 @@ index 8d2f41c..f12a8b1 100644
  LCK_GRP_DECLARE(console_lck_grp, "console");
  
  /* If the NMI string is entered into the console, the system will enter the debugger. */
-@@ -267,6 +319,7 @@ cnputc_locked(char c, boolean_t poll)
+@@ -267,6 +324,7 @@ cnputc_locked(char c, boolean_t poll)
  	}
  
  	cons_ops[idx].putc(c, poll);
@@ -128,7 +128,7 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 index 045bee8..f5c8e12 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -221,4 +221,88 @@ TUNABLE(int, serverperfmode, "serverperfmode", 0);
+@@ -221,4 +221,92 @@ TUNABLE(int, serverperfmode, "serverperfmode", 0);
  
 +#if defined(__arm64__)
 +#include <machine/machine_routines.h>
@@ -221,7 +221,7 @@ index 045bee8..f5c8e12 100644
  static inline void
  kernel_bootstrap_log(const char *message)
  {
-@@ -758,6 +842,9 @@ kernel_bootstrap_thread(void)
+@@ -758,6 +846,9 @@ kernel_bootstrap_thread(void)
  	kernel_bootstrap_thread_log("clock_service_create");
  	clock_service_create();
  	boot_progress_start();
