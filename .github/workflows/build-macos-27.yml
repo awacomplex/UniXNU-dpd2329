@@ -1,0 +1,90 @@
+name: Build vivo Pad3 Pro macOS 27.3 (UniXNU)
+
+on:
+  workflow_dispatch:
+    inputs:
+      steps:
+        description: Build stages to run
+        type: choice
+        options:
+          - kernel
+          - kernel payload
+        default: kernel
+      xcode:
+        description: Xcode version on macos-26 runner
+        required: true
+        default: "26.6"
+      unixnu_ref:
+        description: UniXNU/UniXNU branch or commit
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+env:
+  HOMEBREW_NO_AUTO_UPDATE: 1
+  HOMEBREW_NO_INSTALL_CLEANUP: 1
+  HOMEBREW_NO_ENV_HINTS: 1
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 240
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+    steps:
+      - name: Checkout UniXNU-dpd2329 (board repo)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU main framework
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: unixnu
+          submodules: recursive
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install macOS build tools
+        run: |
+          brew install llvm lld mtools dtc cmake ninja pkgconf bison rustup zstd openssl@3 blacktop/tap/ipsw
+          if ! command -v unifdef >/dev/null; then
+            brew install unifdef
+            echo "$(brew --prefix unifdef)/bin" >> "$GITHUB_PATH"
+          fi
+          if [ -d "$(brew --prefix rustup)/bin" ]; then
+            echo "$(brew --prefix rustup)/bin" >> "$GITHUB_PATH"
+          fi
+
+      - name: Configure dpd2329 macOS 27.3
+        working-directory: unixnu
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu defconfig dpd2329_macos_defconfig -D "$GITHUB_WORKSPACE/device" --os macos-27
+          ./unixnu fetch --os macos-27
+          ./unixnu status --json --os macos-27
+
+      - name: Build XNU macOS 27.3 kernel
+        working-directory: unixnu
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          ./unixnu build kernel --os macos-27
+
+      - name: Upload kernel build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dpd2329-macos27-logs-${{ github.run_attempt }}
+          path: |
+            unixnu/out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/logs/*.log
+          if-no-files-found: warn
+          retention-days: 7

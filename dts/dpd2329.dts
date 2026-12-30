@@ -1,0 +1,59 @@
+/dts-v1/;
+#include "mt6989.dtsi"
+
+/ {
+    model = "vivo Pad3 Pro (DPD2329 / PA2473 / MT8796)";
+    compatible = "vivo,dpd2329", "mediatek,mt6989";
+
+    memory@40000000 {
+        device_type = "memory";
+        reg = <0 0x40000000 0x2 0x00000000>;
+    };
+
+    chosen {
+        framebuffer@f84cf000 {
+            compatible = "simple-framebuffer";
+            reg = <0 0xf84cf000 0 0x07b30000>;
+            width = <3096>;
+            height = <2064>;
+            stride = <12416>;
+            format = "a8b8g8r8";
+        };
+    };
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+        ranges;
+
+        ufshci@112b0000 {
+            compatible = "mediatek,mt6989-ufshci", "jedec,ufs-2.0";
+            reg = <0 0x112b0000 0 0x2a00>;
+            status = "okay";
+        };
+
+        usb0@11201000 {
+            compatible = "mediatek,mt6989-mtu3";
+            reg = <0 0x11201000 0 0x2e00>;
+            status = "okay";
+        };
+
+        watchdog@1c00b000 {
+            compatible = "mediatek,mt6989-wdt";
+            reg = <0 0x1c00b000 0 0x1000>;
+            status = "okay";
+        };
+
+        keypad@1c00e000 {
+            compatible = "mediatek,kp";
+            reg = <0 0x1c00e000 0 0x1000>;
+            status = "okay";
+        };
+
+        spmi@1cc04000 {
+            compatible = "mediatek,mt6989-spmi";
+            reg = <0 0x1cc04000 0 0x1000>;
+            status = "okay";
+        };
+    };
+};

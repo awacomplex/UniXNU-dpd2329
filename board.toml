@@ -1,0 +1,136 @@
+schema_version = 2
+
+[board]
+name = "dpd2329"
+soc = "MT6989"
+soc_source = "mt6989"
+os_profile = "macos-27.3-26C5035r"
+description = "vivo Pad3 Pro (DPD2329 / PA2473 / MT8796 / Dimensity 9300)"
+kit = "dpd2329"
+example = false
+
+[arch]
+page_size = 4096
+
+[components]
+include = [
+  "ArmDTPlatform",
+  "ArmCpu",
+  "SoftwareAES",
+  "RamBlock",
+  "AppleKeyStoreState",
+  "VerifiedRoot",
+  "XnuPrelink",
+  "DarwinBoot",
+  "GopFramebuffer",
+]
+
+[device_tree]
+source = "device:dts/dpd2329.dts"
+include_dirs = ["soc:dts"]
+
+[userdata]
+# Placeholder geometry; actual storage partition will be bound only AFTER UEFI + PAC bring-up succeeds.
+# Do NOT flash userdata over existing Android (sdc91) or Ubuntu (sdc94)!
+first_lba = 0
+last_lba = 0
+lba_bytes = 4096
+
+[kernel]
+defconfig = "dpd2329_macos_defconfig"
+config_fragments = ["arch:configs/common.config", "soc:configs/mt6989.config", "os:configs/macos.config"]
+patch_series = ["arch:patches/xnu/series", "os:patches/xnu/series"]
+archives = [
+  "build-corecrypto-14.py",
+  "build-corecrypto-14.py --namespace",
+  "component:ArmDTPlatform",
+  "component:ArmCpu",
+  "component:SoftwareAES",
+  "build-libpthread-kernel.py",
+  "component:RamBlock",
+  "component:AppleKeyStoreState",
+]
+
+[firmware]
+config = "dpd2329"
+dsc = "Platforms/Vivo/dpd2329Pkg/dpd2329.dsc"
+fd = "Build/dpd2329Pkg/{target}_CLANGDWARF/FV/SILICIUM_UEFI.fd"
+preflight = []
+submodules = []
+patches = []
+packages = ["{uefi}", "{uefi}/Platforms/Vivo", "{tree}/package", "{tree}/drivers/DarwinBoot", "{edk2}"]
+
+[firmware.defines]
+ENABLE_SECUREBOOT = "0"
+DEVICE_MODEL = "0"
+MEMORY_PROTECTION = "TRUE"
+SHIP_MODE = "FALSE"
+
+[payload]
+volume = "UNIXNU"
+size_mib = 200
+loader = "firmware"
+title = "vivo Pad3 Pro macOS 27.3"
+dram_size = "0x200000000"
+panic_screen = true
+timeout = 3
+kernel_args = [
+  "-v",
+  "vc-text=1",
+  "debug=0x14e",
+  "cpus=8",
+  "kt_fixed_zones=120",
+  "-no_slto_panic",
+  "use_contiguous_hint=0",
+  "timebase-hz=24000000",
+  "apfs-boot-shim=1",
+  "acm_fastsim=1",
+  "aks=1",
+  "offline-legacy-register=1",
+  "offline-legacy-gop=1",
+  "offline-legacy-unit-scale=2",
+  "offline-legacy-pm=1",
+  "offline-legacy-validate=1",
+  "offline-legacy-transfer=1",
+  "offline-legacy-phase=4",
+  "offline-mobile-graphics-load=1",
+  "offline-mobile-graphics-client=1",
+  "uefi-watchdog=1",
+]
+
+[payload.adt]
+soc = "dpd2329"
+chip_id = "6050"
+owned_memory_size = "0xE0000000"
+owned_memory_excluded_ranges = 64
+cpu_regs = "0,0x100,0x200,0x300,0x400,0x500,0x600,0x700"
+psci_method = "smc"
+packed_data_ramdisk = true
+unique_chip_id = "required"
+
+[payload.runtime]
+target = "macos27"
+build = "26C5035r"
+data_seed_tool = "scripts/make-macos-data-seed.py"
+data_gib = 24
+skip_setup = true
+boot_shims = true
+
+[adt.product.string]
+model = "K114cAP"
+product-soc-name = "MediaTek Dimensity 9300 (MT8796)"
+artwork-display-gamut = "sRGB"
+
+[adt.defaults.u32]
+sleep-disabled = 1
+vmm-present = 1
+kern.maxvnodes = 32768
+
+[adt.chosen.u32]
+kernel-ctrr-to-be-enabled = 0
+
+[package]
+unixnu = "../UniXNU"
+
+[package.defconfig]
+"macos-27.3-26C5035r" = "dpd2329_macos_defconfig"

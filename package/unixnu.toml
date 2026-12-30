@@ -1,0 +1,11 @@
+version = 1
+
+[boot]
+timeout = 3
+default = "macos"
+
+[[entry]]
+id = "macos"
+title = "vivo Pad3 Pro macOS 27.3"
+type = "xnu"
+path = "Payloads/kernel.macho"
