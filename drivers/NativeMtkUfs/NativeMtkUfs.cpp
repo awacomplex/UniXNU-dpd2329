@@ -39,9 +39,6 @@ extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
     char _ufs_msg[384];                                                         \
     snprintf(_ufs_msg, sizeof(_ufs_msg), __VA_ARGS__);                          \
     printf("%s", _ufs_msg);                                                     \
-    if (&dpd2329_pstore_puts) {                                                 \
-      dpd2329_pstore_puts(_ufs_msg);                                            \
-    }                                                                           \
   } while (0)
 
 extern "C" {
@@ -435,6 +432,7 @@ struct MtkUfsHost {
   uint32_t nutmrs = 0;
   uint32_t blockSize = 0;
   uint64_t capacityBlocks = 0;
+  uint8_t lastSenseKey = 0xFF;
   bool utpReady = false;
 
   WindowInfo windows[3] = {
@@ -971,6 +969,7 @@ struct MtkUfsHost {
   }
 
   bool readBlocksLocked(uint64_t lba, uint32_t blocks, void *out) {
+    lastSenseKey = 0xFF;
     if (!utpReady || !blockSize || blocks == 0 || blocks > 0xFFFFU) return false;
     if (lba > 0xFFFFFFFFULL || blocks - 1ULL > 0xFFFFFFFFULL - lba) return false;
     if (lba >= capacityBlocks || blocks > capacityBlocks - lba) return false;
@@ -1001,9 +1000,21 @@ struct MtkUfsHost {
     }
     const uint8_t *rsp = ucd + kUpiuResponseOffset;
     if (rsp[0] != 0x21 || rsp[2] != kUserLun || rsp[3] != tag || rsp[6] != 0 || rsp[7] != 0) {
+      const uint32_t senseLen = getBe16(rsp + 32);
+      uint8_t key = 0xFF, asc = 0xFF, ascq = 0xFF;
+      if (senseLen >= 4 && senseLen <= 18) {
+        const uint8_t *s = rsp + 34;
+        const uint8_t code = s[0] & 0x7FU;
+        if ((code == 0x70 || code == 0x71) && senseLen >= 14) {
+          key = s[2] & 0x0FU; asc = s[12]; ascq = s[13];
+        } else if ((code == 0x72 || code == 0x73) && senseLen >= 4) {
+          key = s[1] & 0x0FU; asc = s[2]; ascq = s[3];
+        }
+        lastSenseKey = key;
+      }
       dpd2329_ufs_errors = dpd2329_ufs_errors + 1;
-      ufslog("DPD2329-UFS: READ(10) lba=%llu blocks=%u rsp=%02x scsi=%02x\n",
-             static_cast<unsigned long long>(lba), blocks, rsp[6], rsp[7]);
+      ufslog("DPD2329-UFS: READ(10) lba=%llu blocks=%u rsp=%02x scsi=%02x sense=%02x/%02x/%02x (len=%u)\n",
+             static_cast<unsigned long long>(lba), blocks, rsp[6], rsp[7], key, asc, ascq, senseLen);
       return false;
     }
     if (out) {
@@ -1031,8 +1042,21 @@ struct MtkUfsHost {
              blockSize, static_cast<unsigned long long>(capacityBlocks));
       return false;
     }
-    if (!readBlocks(1, 1, gpt) || memcmp(gpt, "EFI PART", 8) != 0) {
-      ufslog("DPD2329-UFS: primary GPT unreadable\n");
+    bool gptOk = false;
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+      if (readBlocks(1, 1, gpt)) {
+        gptOk = true;
+        break;
+      }
+      if (lastSenseKey != 0x06) {
+        break;
+      }
+      ufslog("DPD2329-UFS: LU%u UNIT ATTENTION cleared, retrying GPT read (%u/3)\n",
+             kUserLun, attempt + 1);
+      IOSleep(20);
+    }
+    if (!gptOk || memcmp(gpt, "EFI PART", 8) != 0) {
+      ufslog("DPD2329-UFS: primary GPT unreadable (ok=%d)\n", gptOk ? 1 : 0);
       return false;
     }
     dpd2329_ufs_stage = 9;
