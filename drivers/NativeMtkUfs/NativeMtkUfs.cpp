@@ -684,6 +684,11 @@ struct MtkUfsHost {
         hl < hostBytes || dl < kDataBytes || (hostPhys & 4095U) || (dataPhys & 4095U)) {
       return false;
     }
+    if (!(dpd2329_ufs_hcap & kCcapDma64) &&
+        (hostPhys + hostBytes > 0x100000000ULL || dataPhys + kDataBytes > 0x100000000ULL)) {
+      ufslog("DPD2329-UFS: CCAP lacks DMA64 but buffers > 4 GiB\n");
+      return false;
+    }
     bzero(hostPtr, hostBytes);
     bzero(dataPtr, kDataBytes);
     for (unsigned tag = 0; tag < nutrs; ++tag) {
