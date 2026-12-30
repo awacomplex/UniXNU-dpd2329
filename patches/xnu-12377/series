@@ -1,0 +1,3 @@
+# Prerequisite xnu-12377 patches applied before os:patches/xnu/series
+sheng-platform-power.patch
+native-smp-secondary.patch
