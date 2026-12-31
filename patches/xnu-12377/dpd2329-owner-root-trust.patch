@@ -40,7 +40,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 9969eb6f..d2329303 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8187,6 +8187,257 @@ done:
+@@ -8187,6 +8187,341 @@ done:
  }
  #endif
  
@@ -293,12 +293,96 @@ index 9969eb6f..d2329303 100644
 +	} else {
 +		printf("DPD2329-SHIM: skipped by dpd2329-no-shim=1\n");
 +	}
++	/* Mount OS and App cryptex views at /System/Volumes/Preboot/Cryptexes/{OS,App}. */
++	{
++		static const char *const mdirs[] = {
++			"/private/var/dpd2329",
++			"/private/var/dpd2329/preboot",
++			"/private/var/dpd2329/preboot/Cryptexes",
++			"/private/var/dpd2329/preboot/Cryptexes/OS",
++			"/private/var/dpd2329/preboot/Cryptexes/OS/System",
++			"/private/var/dpd2329/preboot/Cryptexes/OS/usr",
++			"/private/var/dpd2329/preboot/Cryptexes/App",
++		};
++		for (size_t i = 0; i < sizeof(mdirs) / sizeof(mdirs[0]); ++i) {
++			struct mkdir_args dm = {.path = scratch + 0xc00, .mode = 0755};
++			if (!copyout(mdirs[i], dm.path, strlen(mdirs[i]) + 1)) {
++				(void)mkdir(p, &dm, &rv);
++			}
++		}
++		static const struct { const char *src; const char *dst; int fl; } binds[] = {
++			{"/private/var/dpd2329/preboot", "/System/Volumes/Preboot", MNT_UNION},
++			{"/System", "/System/Volumes/Preboot/Cryptexes/OS/System", 0},
++			{"/usr", "/System/Volumes/Preboot/Cryptexes/OS/usr", 0},
++		};
++		int cerr = 0;
++		for (size_t i = 0; i < sizeof(binds) / sizeof(binds[0]) && !cerr; ++i) {
++			struct mount_args cr = {
++				.type = scratch + 0xa00,
++				.path = scratch + 0xa20,
++				.flags = (int)(MNT_RDONLY | binds[i].fl),
++				.data = scratch + 0xb00,
++			};
++			cerr = copyout("bindfs", cr.type, 7);
++			if (!cerr) cerr = copyout(binds[i].dst, cr.path, strlen(binds[i].dst) + 1);
++			if (!cerr) cerr = copyout(binds[i].src, cr.data, strlen(binds[i].src) + 1);
++			if (!cerr) {
++				native_bindfs_boot_mount = 1;
++				cerr = mount(p, &cr, &rv);
++				native_bindfs_boot_mount = 0;
++			}
++		}
++		int jsc_err = -1;
++		if (!cerr) {
++			vnode_t vp = NULLVP;
++			jsc_err = vnode_lookup("/System/Cryptexes/OS/System/Library/Frameworks/JavaScriptCore.framework/Versions/A/Resources/Info.plist",
++			    0, &vp, ctx);
++			if (vp) vnode_put(vp);
++		}
++		printf("DPD2329-PREBOOT: OS cryptex view status=%d jsc=%d\n", cerr, jsc_err);
++		if (!cerr) {
++			dev_t app_dev = NODEV;
++			char app_path[64] = {0};
++			int aerr = ENODEV;
++			if (native_verified_block_volume_device("F2AEA010-C8EB-4AF8-92A9-4B90781CD668",
++			    &app_dev, app_path, sizeof(app_path))) {
++				user64_addr_t aspec = scratch + 0x160;
++				uint8_t apay[0x150] = {0};
++				uint64_t aflags = MNT_RDONLY;
++				uint16_t amode = 1;
++				uint32_t aanon = 99;
++				memcpy(apay, &aspec, sizeof(aspec));
++				memcpy(apay + 8, &aflags, sizeof(aflags));
++				memcpy(apay + 16, &amode, sizeof(amode));
++				memcpy(apay + 0x144, &aanon, sizeof(aanon));
++				memcpy(apay + 0x148, &aanon, sizeof(aanon));
++				struct mount_args ar = {
++					.type = scratch + 0x100,
++					.path = scratch + 0x120,
++					.flags = (int)(MNT_RDONLY | MNT_DONTBROWSE),
++					.data = scratch + 0x200,
++				};
++				aerr = copyout("apfs", ar.type, 5);
++				if (!aerr) aerr = copyout("/System/Volumes/Preboot/Cryptexes/App", ar.path, 38);
++				if (!aerr) aerr = copyout(app_path, aspec, strlen(app_path) + 1);
++				if (!aerr) aerr = copyout(apay, ar.data, sizeof(apay));
++				if (!aerr) aerr = mount(p, &ar, &rv);
++			}
++			int saf_err = -1;
++			if (!aerr) {
++				vnode_t vp = NULLVP;
++				saf_err = vnode_lookup("/Applications/Safari.app/Contents/Info.plist", 0, &vp, ctx);
++				if (vp) vnode_put(vp);
++			}
++			printf("DPD2329-PREBOOT: App cryptex %s status=%d safari=%d\n", app_path, aerr, saf_err);
++		}
++	}
 +}
 +
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -9117,3 +9368,9 @@ load_init_program(proc_t p)
+@@ -9117,3 +9452,9 @@ load_init_program(proc_t p)
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
  	user_addr_t init_envp = USER_ADDR_NULL;
 +#if !defined(XNU_OWNER_CACHE_MOUNT) || !XNU_OWNER_CACHE_MOUNT
