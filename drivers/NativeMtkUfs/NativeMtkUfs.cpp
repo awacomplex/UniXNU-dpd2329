@@ -49,6 +49,21 @@ volatile uint32_t dpd2329_ufs_version = 0;
 volatile uint32_t dpd2329_ufs_hcs = 0;
 volatile uint32_t dpd2329_ufs_hcap = 0;
 volatile uint32_t dpd2329_ufs_block_requests = 0;
+volatile uint64_t dpd2329_ufs_bytes = 0;
+volatile uint64_t dpd2329_ufs_last_lba = 0;
+volatile uint32_t dpd2329_ufs_last_blocks = 0;
+const char *volatile dpd2329_ufs_last_win = "-";
+}
+
+extern "C" void dpd2329_ufs_heartbeat(uint32_t ticks, unsigned long fb_va, unsigned long fb_bytes) {
+  ufslog("DPD2329-HB: t=%us fb=0x%lx/%lu reads=%u req=%u bytes=%lluMiB errs=%u last=%s:%llu+%u\n",
+         ticks / 2U, fb_va, fb_bytes,
+         dpd2329_ufs_reads, dpd2329_ufs_block_requests,
+         static_cast<unsigned long long>(dpd2329_ufs_bytes >> 20),
+         dpd2329_ufs_errors,
+         dpd2329_ufs_last_win ? dpd2329_ufs_last_win : "-",
+         static_cast<unsigned long long>(dpd2329_ufs_last_lba),
+         dpd2329_ufs_last_blocks);
 }
 
 namespace {
@@ -1310,6 +1325,10 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
     }
     const uint32_t req =
         __atomic_fetch_add(&dpd2329_ufs_block_requests, 1, __ATOMIC_RELAXED) + 1;
+    dpd2329_ufs_last_win = fName;
+    dpd2329_ufs_last_lba = block;
+    dpd2329_ufs_last_blocks = static_cast<uint32_t>(nblks);
+    __atomic_fetch_add(&dpd2329_ufs_bytes, nblks * 4096ULL, __ATOMIC_RELAXED);
     if (req <= 24) {
       ufslog("DPD2329-UFS: [%s] req=%u block=%llu nblks=%llu\n",
              fName, req, static_cast<unsigned long long>(block),
