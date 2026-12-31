@@ -1,0 +1,121 @@
+name: Analyze macOS 27.3 WindowServer Metal/Format checks
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: macos-26
+    timeout-minutes: 25
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Checkout UniXNU main framework
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: unixnu
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install ipsw
+        run: brew install --formula blacktop/tap/ipsw
+
+      - name: Fetch and decrypt SystemOS DMG (dyld_shared_cache_arm64e)
+        run: |
+          set -euo pipefail
+          URL="https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          mkdir -p work
+          python3 - "$URL" <<'PY'
+          import os, plistlib, sys, zipfile
+          sys.path.insert(0, os.path.abspath("unixnu/scripts"))
+          from unixnu.ipsw import RangeFile, CHUNK
+          url = sys.argv[1]
+          stream = RangeFile(url)
+          zf = zipfile.ZipFile(stream)
+          bm = plistlib.loads(zf.read("BuildManifest.plist"))
+          ident = next(i for i in bm["BuildIdentities"] if i["Info"]["DeviceClass"] == "k114cap" and i["Info"]["RestoreBehavior"] == "Erase")
+          member = ident["Manifest"]["Cryptex1,SystemOS"]["Info"]["Path"]
+          info = zf.getinfo(member)
+          print(f"Fetching SystemOS -> {member} ({info.file_size / (1<<30):.2f} GiB)", flush=True)
+          with zf.open(member) as src, open("work/sysos.dmg.aea", "wb") as dst:
+              with stream.prefetch(stream.tell(), info.compress_size, 32):
+                  while b := src.read(CHUNK):
+                      dst.write(b)
+          PY
+          KEY=$(ipsw fw aea --key "work/sysos.dmg.aea" | grep '^base64:' | head -n 1)
+          /usr/bin/aea decrypt -i "work/sysos.dmg.aea" -o "work/sysos.dmg" -key-value "$KEY"
+          rm -f "work/sysos.dmg.aea"
+          ls -lh work/
+
+      - name: Inspect SkyLight and QuartzCore symbols in 26C5035r
+        run: |
+          set -euo pipefail
+          mkdir -p mnt_sys
+          hdiutil attach -readonly -nobrowse -mountpoint mnt_sys work/sysos.dmg
+          DSC="mnt_sys/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"
+          if [ ! -f "$DSC" ]; then
+            DSC=$(find mnt_sys -name "dyld_shared_cache_arm64e" 2>/dev/null | head -n 1)
+          fi
+          echo "=== DSC: $DSC ==="
+          ipsw dyld info "$DSC" | head -n 80 || true
+          echo "=== SYMADDR LOOKUPS ==="
+          for sym in _WSSystemCanCompositeWithMetal _WSCompositorActivateDefault _WSCompositeDestinationCreateWithIOSurface _WSDisplayGetPixelFormat _WSGetMetalDevice; do
+            echo "--- $sym ---"
+            ipsw dyld symaddr "$DSC" "$sym" 2>&1 || true
+          done
+          echo "=== DISASM KEY FUNCTIONS ==="
+          python3 - "$DSC" <<'PY'
+          import re, subprocess, sys
+          dsc = sys.argv[1]
+          def find_va(sym):
+              r = subprocess.run(["ipsw", "dyld", "symaddr", dsc, sym], capture_output=True, text=True)
+              m = re.search(r"0x[0-9a-fA-F]{9,16}", r.stdout + "\n" + r.stderr)
+              return int(m.group(0), 16) if m else None
+          def dis(label, va, count=70):
+              print(f"\n=== DISASM {label} @ {hex(va)} ===")
+              r = subprocess.run(["ipsw", "dyld", "disass", dsc, "--vaddr", hex(va), "--count", str(count)], capture_output=True, text=True)
+              print((r.stdout or r.stderr)[:8000])
+          for sym, cnt in [
+              ("_WSSystemCanCompositeWithMetal", 80),
+              ("_WSCompositorActivateDefault", 90),
+              ("_WSCompositeDestinationCreateWithIOSurface", 90),
+          ]:
+              va = find_va(sym)
+              if va:
+                  dis(sym, va, cnt)
+              else:
+                  print(f"MISSING: {sym}")
+          # Map VAs to split cache file + file offset
+          print("\n=== SPLIT CACHE MAPPING ===")
+          r = subprocess.run(["ipsw", "dyld", "info", dsc, "--mappings"], capture_output=True, text=True)
+          print((r.stdout or r.stderr)[:12000])
+          # Also dump bytes at dyld_shared_cache_arm64e.03 + 0x5de1134
+          p03 = dsc + ".03"
+          try:
+              with open(p03, "rb") as f:
+                  f.seek(0x5de1134 - 16)
+                  b = f.read(48)
+                  print(f"\n=== .03+0x5de1134 bytes (orig at +16) ===")
+                  print(b.hex())
+          except Exception as e:
+              print("err .03:", e)
+          # Search SkyLight and QuartzCore symbols for Metal/Compression/Display format
+          print("\n=== SKYLIGHT/QUARTZCORE SYMBOL GREP ===")
+          for img, pat in [
+              ("SkyLight", "CanComposite|ActivateDefault|CompositeDestination|NoMetal|Software|MetalDevice|DisplayType|s_map"),
+              ("QuartzCore", "framebuffer_pixel_format|compression|uncompressed|is_virtualized|CADeviceIsVirtualized|has_metal|software"),
+          ]:
+              print(f"--- {img} ---")
+              r = subprocess.run(["ipsw", "dyld", "symaddr", dsc, "--image", img, "--pattern", pat], capture_output=True, text=True)
+              out = (r.stdout or r.stderr).splitlines()
+              print("\n".join(out[:80]))
+          PY
+          hdiutil detach mnt_sys || true
