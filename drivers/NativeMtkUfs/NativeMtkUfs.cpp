@@ -34,6 +34,23 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
+extern "C" volatile uint32_t dpd2329_pstore_drops __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_gic_boot[8] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_gic_stride __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_core_timer[16] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_core_sgi[16] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_running __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_step[16] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_smp_fail[16] __attribute__((weak_import));
+extern "C" volatile int32_t armcpu_smp_psci_rc[16] __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_irq_phase __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_irq_id __attribute__((weak_import));
+extern "C" volatile uint64_t armcpu_spi_storm_count __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_spi_storm_id __attribute__((weak_import));
+extern "C" volatile uint64_t armcpu_spi_unhandled __attribute__((weak_import));
+extern "C" volatile uint32_t armcpu_spi_unhandled_id __attribute__((weak_import));
+extern "C" void armcpu_sgi_selfprobe(uint64_t *out) __attribute__((weak_import));
+extern "C" unsigned armcpu_stats_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 
 #define ufslog(...)                                                             \
   do {                                                                          \
@@ -63,10 +80,16 @@ volatile uint32_t dpd2329_io_bad = 0;
 }
 
 extern "C" void dpd2329_ufs_heartbeat(uint32_t ticks, unsigned long fb_va, unsigned long fb_bytes) {
-  char msg[224];
+  static bool gGicLogged = false;
+  static bool gSgiProbed = false;
+  uint64_t mpidr = 0;
+  __asm__ volatile("mrs %0, mpidr_el1" : "=r"(mpidr));
+  const unsigned wdtCpu = static_cast<unsigned>((mpidr >> 8) & 0xFU);
+  const uint32_t drops = &dpd2329_pstore_drops ? dpd2329_pstore_drops : 0U;
+  char msg[320];
   snprintf(msg, sizeof(msg),
-           "DPD2329-HB: t=%us r=%u w=%u req=%u syn=%u bad=%u act=%u st=%u/%u b=%lluMiB e=%u last=%s:%llu+%u\n",
-           ticks / 2U,
+           "DPD2329-HB: t=%us c=%u d=%u r=%u w=%u req=%u syn=%u bad=%u act=%u st=%u/%u b=%lluMiB e=%u last=%s:%llu+%u\n",
+           ticks / 2U, wdtCpu, drops,
            dpd2329_ufs_reads, dpd2329_ufs_writes, dpd2329_ufs_block_requests,
            dpd2329_io_syncs, dpd2329_io_bad, dpd2329_io_active,
            dpd2329_io_stage, dpd2329_io_dir,
@@ -79,6 +102,62 @@ extern "C" void dpd2329_ufs_heartbeat(uint32_t ticks, unsigned long fb_va, unsig
     dpd2329_pstore_puts(msg);
   } else {
     printf("%s", msg);
+  }
+  if (!gGicLogged && &armcpu_gic_boot && &armcpu_gic_stride) {
+    gGicLogged = true;
+    snprintf(msg, sizeof(msg),
+             "DPD2329-GIC: igrp=%x isen=%x ctlr=%x typer=%x gmod=%x pmr=%x igen=%x sre=%x stride=%x\n",
+             armcpu_gic_boot[0], armcpu_gic_boot[1], armcpu_gic_boot[2], armcpu_gic_boot[3],
+             armcpu_gic_boot[4], armcpu_gic_boot[5], armcpu_gic_boot[6], armcpu_gic_boot[7],
+             armcpu_gic_stride);
+    if (&dpd2329_pstore_puts) dpd2329_pstore_puts(msg);
+  }
+  if (!gSgiProbed && ticks >= 10U && &armcpu_sgi_selfprobe) {
+    unsigned doProbe = 0;
+    PE_parse_boot_argn("dpd2329-sgi-probe", &doProbe, sizeof(doProbe));
+    gSgiProbed = true;
+    if (doProbe) {
+      uint64_t out[10] = {};
+      armcpu_sgi_selfprobe(out);
+      snprintf(msg, sizeof(msg),
+               "DPD2329-SGI: mpidr=%llx g1=%llx g0=%llx pmr=%llx ig=%llx sre=%llx ctlr=%llx rpr=%llx sgi=%llu pmr_t=%llu\n",
+               static_cast<unsigned long long>(out[0]), static_cast<unsigned long long>(out[1]),
+               static_cast<unsigned long long>(out[2]), static_cast<unsigned long long>(out[3]),
+               static_cast<unsigned long long>(out[4]), static_cast<unsigned long long>(out[5]),
+               static_cast<unsigned long long>(out[6]), static_cast<unsigned long long>(out[7]),
+               static_cast<unsigned long long>(out[8]), static_cast<unsigned long long>(out[9]));
+      if (&dpd2329_pstore_puts) dpd2329_pstore_puts(msg);
+    }
+  }
+  if (&armcpu_smp_running && &armcpu_smp_step && &armcpu_core_timer && &armcpu_core_sgi) {
+    snprintf(msg, sizeof(msg),
+             "DPD2329-SMP: run=%u st=%u/%u/%u/%u/%u/%u/%u/%u f=%u/%u/%u/%u/%u/%u/%u/%u t=%u/%u/%u/%u/%u/%u/%u/%u i=%u/%u/%u/%u/%u/%u/%u/%u irq=%u/%u strm=%llu(%u) unh=%llu(%u)\n",
+             armcpu_smp_running,
+             armcpu_smp_step[0], armcpu_smp_step[1], armcpu_smp_step[2], armcpu_smp_step[3],
+             armcpu_smp_step[4], armcpu_smp_step[5], armcpu_smp_step[6], armcpu_smp_step[7],
+             &armcpu_smp_fail ? armcpu_smp_fail[0] : 0U, &armcpu_smp_fail ? armcpu_smp_fail[1] : 0U,
+             &armcpu_smp_fail ? armcpu_smp_fail[2] : 0U, &armcpu_smp_fail ? armcpu_smp_fail[3] : 0U,
+             &armcpu_smp_fail ? armcpu_smp_fail[4] : 0U, &armcpu_smp_fail ? armcpu_smp_fail[5] : 0U,
+             &armcpu_smp_fail ? armcpu_smp_fail[6] : 0U, &armcpu_smp_fail ? armcpu_smp_fail[7] : 0U,
+             armcpu_core_timer[0], armcpu_core_timer[1], armcpu_core_timer[2], armcpu_core_timer[3],
+             armcpu_core_timer[4], armcpu_core_timer[5], armcpu_core_timer[6], armcpu_core_timer[7],
+             armcpu_core_sgi[0], armcpu_core_sgi[1], armcpu_core_sgi[2], armcpu_core_sgi[3],
+             armcpu_core_sgi[4], armcpu_core_sgi[5], armcpu_core_sgi[6], armcpu_core_sgi[7],
+             &armcpu_irq_phase ? armcpu_irq_phase : 0U, &armcpu_irq_id ? armcpu_irq_id : 0U,
+             static_cast<unsigned long long>(&armcpu_spi_storm_count ? armcpu_spi_storm_count : 0ULL),
+             &armcpu_spi_storm_id ? armcpu_spi_storm_id : 0U,
+             static_cast<unsigned long long>(&armcpu_spi_unhandled ? armcpu_spi_unhandled : 0ULL),
+             &armcpu_spi_unhandled_id ? armcpu_spi_unhandled_id : 0U);
+    if (&dpd2329_pstore_puts) dpd2329_pstore_puts(msg);
+  }
+  if (&armcpu_stats_row) {
+    char row[256] = {};
+    if (armcpu_stats_row(0, row, sizeof(row) - 2) > 0) {
+      size_t n = strlen(row);
+      row[n++] = '\n';
+      row[n] = '\0';
+      if (&dpd2329_pstore_puts) dpd2329_pstore_puts(row);
+    }
   }
   (void)fb_va;
   (void)fb_bytes;
