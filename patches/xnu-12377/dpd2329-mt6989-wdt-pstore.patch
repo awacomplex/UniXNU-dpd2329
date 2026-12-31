@@ -12,7 +12,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 8d2f41c..f12a8b1 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -141,6 +141,154 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+@@ -141,6 +141,155 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
  extern bool console_mirror;
  bool console_mirror = false;
  
@@ -133,7 +133,8 @@ index 8d2f41c..f12a8b1 100644
 +			    dpd2329_str_has(dpd2329_pstore_line, "IOSurface") ||
 +			    dpd2329_str_has(dpd2329_pstore_line, "NativeLegacy") ||
 +			    dpd2329_str_has(dpd2329_pstore_line, "exec: pid") ||
-+			    dpd2329_str_has(dpd2329_pstore_line, "exit: pid")) {
++			    dpd2329_str_has(dpd2329_pstore_line, "exit: pid") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "text-fixup")) {
 +				for (uint32_t i = 0; i < dpd2329_pstore_line_len; i++) {
 +					dpd2329_pstore_putc_unlocked(dpd2329_pstore_line[i]);
 +				}

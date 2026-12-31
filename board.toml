@@ -94,6 +94,10 @@ kernel_args = [
   "disable-watchdogd=1",
   "dpd2329-wdt-max=0",
 ]
+# Keep 8-bit BGRA instead of 'RGhA' while vmm-present=1 (matches macOS 27.3 26C5035r QuartzCore).
+text_fixups = [
+  "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+]
 
 [payload.adt]
 soc = "dpd2329"

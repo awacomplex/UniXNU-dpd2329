@@ -40,10 +40,168 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 9969eb6f..d2329303 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8187,6 +8187,380 @@ done:
+@@ -8187,6 +8187,539 @@ done:
  }
  #endif
  
++static int
++dpd2329_find_sub(const char *hay, int hlen, const char *ndl)
++{
++	int nlen = (int)strlen(ndl);
++	if (nlen <= 0 || hlen < nlen) {
++		return -1;
++	}
++	for (int i = 0; i <= hlen - nlen; i++) {
++		if (hay[i] == ndl[0] && memcmp(hay + i, ndl, (size_t)nlen) == 0) {
++			return i;
++		}
++	}
++	return -1;
++}
++
++static void
++dpd2329_dump_slice(const char *tag, const char *buf, int len, int start, int max_bytes)
++{
++	extern void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
++	if (!&dpd2329_pstore_puts || start < 0 || start >= len) {
++		return;
++	}
++	int take = len - start;
++	if (take > max_bytes) {
++		take = max_bytes;
++	}
++	char *tmp = kalloc_data((vm_size_t)take + 1, Z_WAITOK);
++	if (!tmp) {
++		return;
++	}
++	memcpy(tmp, buf + start, (size_t)take);
++	tmp[take] = '\0';
++	dpd2329_pstore_puts(tag);
++	dpd2329_pstore_puts(tmp);
++	dpd2329_pstore_puts("\n");
++	kfree_data(tmp, (vm_size_t)take + 1);
++}
++
++static void
++dpd2329_dump_ws_crash(vfs_context_t ctx)
++{
++	extern void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
++	if (!&dpd2329_pstore_puts) {
++		return;
++	}
++	static const char *const dirs[] = {
++		"/Library/Logs/DiagnosticReports",
++		"/Library/Logs/DiagnosticReports/Retired",
++		"/private/var/root/Library/Logs/DiagnosticReports",
++	};
++	char best_dir[96] = {0};
++	char best_name[128] = {0};
++	for (unsigned d = 0; d < 3; d++) {
++		vnode_t dvp = NULLVP;
++		if (vnode_lookup(dirs[d], 0, &dvp, ctx) || dvp == NULLVP) {
++			continue;
++		}
++		char *dbuf = kalloc_data(4096, Z_WAITOK);
++		uio_t uio = dbuf ? uio_create(1, 0, UIO_SYSSPACE, UIO_READ) : NULL;
++		int eof = 0, total = 0, shown = 0;
++		char sample[192] = {0};
++		int sat = 0;
++		while (uio && !eof) {
++			uio_reset(uio, uio_offset(uio), UIO_SYSSPACE, UIO_READ);
++			uio_addiov(uio, CAST_USER_ADDR_T(dbuf), 4096);
++			int entries = 0;
++			if (VNOP_READDIR(dvp, uio, 0, &eof, &entries, ctx)) {
++				break;
++			}
++			const size_t used = 4096 - (size_t)uio_resid(uio);
++			if (!used) {
++				break;
++			}
++			for (size_t at = 0; at + sizeof(struct dirent) - sizeof(((struct dirent *)0)->d_name) <= used; ) {
++				const struct dirent *ent = (const struct dirent *)(dbuf + at);
++				if (!ent->d_reclen) {
++					break;
++				}
++				if (ent->d_namlen > 0 && ent->d_namlen < sizeof(best_name) &&
++				    ent->d_name[0] != '.') {
++					total++;
++					if (shown < 4 && sat < (int)sizeof(sample) - 48) {
++						sat += snprintf(sample + sat, sizeof(sample) - (size_t)sat,
++						    " %.*s", (int)ent->d_namlen, ent->d_name);
++						shown++;
++					}
++					if (ent->d_namlen >= 12 &&
++					    strncmp(ent->d_name, "WindowServer", 12) == 0) {
++						char nm[128];
++						memcpy(nm, ent->d_name, ent->d_namlen);
++						nm[ent->d_namlen] = '\0';
++						if (best_name[0] == '\0' || strcmp(nm, best_name) > 0) {
++							strlcpy(best_dir, dirs[d], sizeof(best_dir));
++							strlcpy(best_name, nm, sizeof(best_name));
++						}
++					}
++				}
++				at += ent->d_reclen;
++			}
++		}
++		if (uio) uio_free(uio);
++		if (dbuf) kfree_data(dbuf, 4096);
++		vnode_put(dvp);
++		char msg[280];
++		snprintf(msg, sizeof(msg), "DPD2329-DIAG: %s count=%d%s\n", dirs[d], total, sample);
++		dpd2329_pstore_puts(msg);
++	}
++	if (best_name[0] == '\0') {
++		dpd2329_pstore_puts("DPD2329-WS-IPS: none\n");
++		return;
++	}
++	char full[256];
++	snprintf(full, sizeof(full), "%s/%s", best_dir, best_name);
++	vnode_t vp = NULLVP;
++	if (vnode_lookup(full, 0, &vp, ctx) || vp == NULLVP) {
++		dpd2329_pstore_puts("DPD2329-WS-IPS: lookup failed\n");
++		return;
++	}
++	off_t sz = 0;
++	if (!vnode_size(vp, &sz, ctx) && sz > 0) {
++		char hdr[320];
++		snprintf(hdr, sizeof(hdr), "DPD2329-WS-IPS: %s size=%lld\n", full, (long long)sz);
++		dpd2329_pstore_puts(hdr);
++		const int cap = (sz > 65536) ? 65536 : (int)sz;
++		char *fbuf = kalloc_data((vm_size_t)cap + 1, Z_WAITOK | Z_ZERO);
++		if (fbuf) {
++			int resid = 0;
++			if (!vn_rdwr(UIO_READ, vp, fbuf, cap, 0, UIO_SYSSPACE, 0,
++			    vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx))) {
++				int got = cap - resid;
++				fbuf[got] = '\0';
++				int p_exc = dpd2329_find_sub(fbuf, got, "\"exception\"");
++				if (p_exc >= 0) {
++					dpd2329_dump_slice("DPD2329-WS-EXC: ", fbuf, got, p_exc, 700);
++				}
++				int p_term = dpd2329_find_sub(fbuf, got, "\"termination\"");
++				if (p_term >= 0 && (p_exc < 0 || p_term > p_exc + 600)) {
++					dpd2329_dump_slice("DPD2329-WS-TERM: ", fbuf, got, p_term, 500);
++				}
++				int p_asi = dpd2329_find_sub(fbuf, got, "\"asi\"");
++				if (p_asi >= 0) {
++					dpd2329_dump_slice("DPD2329-WS-ASI: ", fbuf, got, p_asi, 500);
++				}
++				int p_trig = dpd2329_find_sub(fbuf, got, "\"triggered\":true");
++				if (p_trig >= 0) {
++					int st = (p_trig > 900) ? (p_trig - 900) : 0;
++					dpd2329_dump_slice("DPD2329-WS-THR: ", fbuf, got, st, 1100);
++				}
++				if (p_exc < 0 && p_trig < 0) {
++					dpd2329_dump_slice("DPD2329-WS-HEAD: ", fbuf, got, 0, 1200);
++				}
++			}
++			kfree_data(fbuf, (vm_size_t)cap + 1);
++		}
++	}
++	vnode_put(vp);
++}
++
 +static int
 +dpd2329_mount_systemos(proc_t p, user_addr_t scratch)
 +{
@@ -384,7 +542,7 @@ index 9969eb6f..d2329303 100644
 +		if (!lerr && lvp != NULLVP) {
 +			off_t lsz = 0;
 +			if (!vnode_size(lvp, &lsz, ctx) && lsz > 0) {
-+				const int chunk = (lsz > 3072) ? 3072 : (int)lsz;
++				const int chunk = (lsz > 1024) ? 1024 : (int)lsz;
 +				const off_t off = lsz - chunk;
 +				char *lbuf = kalloc_data((vm_size_t)chunk + 1, Z_WAITOK | Z_ZERO);
 +				if (lbuf) {
@@ -409,6 +567,7 @@ index 9969eb6f..d2329303 100644
 +			printf("DPD2329-PREV-LAUNCHD-LOG none (err=%d)\n", lerr);
 +		}
 +	}
++	dpd2329_dump_ws_crash(ctx);
 +	/* Optional GOP linear framebuffer display (gated by offline-legacy-register=1). */
 +	{
 +		extern void dpd2329_legacy_display_start(void) __attribute__((weak_import));
@@ -421,7 +580,7 @@ index 9969eb6f..d2329303 100644
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -9117,3 +9484,9 @@ load_init_program(proc_t p)
+@@ -9117,3 +9643,9 @@ load_init_program(proc_t p)
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
  	user_addr_t init_envp = USER_ADDR_NULL;
 +#if !defined(XNU_OWNER_CACHE_MOUNT) || !XNU_OWNER_CACHE_MOUNT
