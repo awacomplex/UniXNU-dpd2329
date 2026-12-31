@@ -363,8 +363,8 @@ void dpd2329_legacy_display_start(void) {
         return;
     }
 
-    extern "C" void dpd2329_software_aes_start(void);
-    extern "C" void dpd2329_ethernet_start(void);
+    extern void dpd2329_software_aes_start(void);
+    extern void dpd2329_ethernet_start(void);
     dpd2329_software_aes_start();
     dpd2329_ethernet_start();
 
