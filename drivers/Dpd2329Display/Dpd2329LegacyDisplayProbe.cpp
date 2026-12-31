@@ -26,6 +26,7 @@ extern "C" IOService *native_legacy_display_allocate(void);
 extern "C" kern_return_t OSKextLoadKextWithIdentifier(const char *);
 extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
 extern "C" volatile uint32_t native_legacy_formats[10] __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
 extern "C" const unsigned native_legacy_request_layout[6] __attribute__((weak_import));
 
 // Strong ABI support hooks for static arm64e kernel link (no chained-fixup weak imports).
@@ -102,6 +103,7 @@ volatile int native_legacy_transfer_status = -1;
 volatile uint32_t native_legacy_vsync_sent = 0;
 volatile uint32_t native_legacy_vsync_arms = 0;
 volatile uint32_t native_legacy_vsync_hz = 0;
+volatile uint32_t native_legacy_vsync_ev[6] = {};
 volatile uint64_t native_legacy_copy_count = 0;
 volatile uint64_t native_legacy_copy_last_us = 0;
 volatile uint64_t native_legacy_copy_bytes = 0;
@@ -322,6 +324,7 @@ void native_legacy_gpu_fallback_observed(int) {}
 
 void native_legacy_vsync_observed(unsigned event, unsigned hz) {
     native_legacy_vsync_hz = hz;
+    if (event < 6u) __atomic_add_fetch(&native_legacy_vsync_ev[event], 1u, __ATOMIC_RELAXED);
     if (event == 0) __atomic_add_fetch(&native_legacy_vsync_arms, 1u, __ATOMIC_RELAXED);
     if (event == 1) __atomic_add_fetch(&native_legacy_vsync_sent, 1u, __ATOMIC_RELAXED);
 }
@@ -383,27 +386,38 @@ void dpd2329_fb_report_stats(void) {
     if (!gDisplayStarted) return;
     uint32_t seq = __atomic_add_fetch(&gDisplayHbCount, 1u, __ATOMIC_RELAXED);
     if ((seq % 2u) != 1u) return; // every 10s
-    char msg[240];
-    uint32_t f0 = 0, f2 = 0, f3 = 0, f4 = 0, f8 = 0, f9 = 0;
+    char msg[320];
+    uint32_t f0 = 0, f2 = 0, f3 = 0, f4 = 0;
     if (&native_legacy_formats) {
         f0 = native_legacy_formats[0];
         f2 = native_legacy_formats[2];
         f3 = native_legacy_formats[3];
         f4 = native_legacy_formats[4];
-        f8 = native_legacy_formats[8];
-        f9 = native_legacy_formats[9];
+    }
+    uint32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s8 = 0, s11 = 0, s15 = 0;
+    if (&native_legacy_swapstat) {
+        s0 = native_legacy_swapstat[0];
+        s1 = native_legacy_swapstat[1];
+        s2 = native_legacy_swapstat[2];
+        s3 = native_legacy_swapstat[3];
+        s4 = native_legacy_swapstat[4];
+        s8 = native_legacy_swapstat[8];
+        s11 = native_legacy_swapstat[11];
+        s15 = native_legacy_swapstat[15];
     }
     snprintf(msg, sizeof(msg),
-             "DPD2329-FBSTAT: st=%u aes=%d eth=%d cli=%u/%d acc=%u rej=%u frm=%u xfer=%u vs=%u/%u/%u fmt=%u/%u no=%u:%08x cpu=%u/%u cp=%llu(%lluus)\n",
+             "DPD2329-FBSTAT: st=%u cli=%u/%d acc=%u rej=%u frm=%u xfer=%u vs=%u/%u/%u fmt=%u/%u no=%u:%08x cp=%llu(%lluus) ss=%u/%u/%u/%u/%u/%u/%u/%u ve=%u/%u/%u/%u/%u/%u\n",
              native_legacy_stage,
-             (int)dpd2329_software_aes_state, (int)dpd2329_ethernet_state,
              native_legacy_client_calls, native_legacy_client_status,
              native_legacy_swap_accepted, native_legacy_swap_rejected,
              native_legacy_frame_count, native_legacy_transfer_calls,
              native_legacy_vsync_hz, native_legacy_vsync_arms, native_legacy_vsync_sent,
-             f0, f2, f3, f4, f8, f9,
+             f0, f2, f3, f4,
              (unsigned long long)native_legacy_copy_count,
-             (unsigned long long)native_legacy_copy_last_us);
+             (unsigned long long)native_legacy_copy_last_us,
+             s0, s1, s2, s3, s4, s8, s11, s15,
+             native_legacy_vsync_ev[0], native_legacy_vsync_ev[1], native_legacy_vsync_ev[2],
+             native_legacy_vsync_ev[3], native_legacy_vsync_ev[4], native_legacy_vsync_ev[5]);
     fb_log(msg);
 }
 

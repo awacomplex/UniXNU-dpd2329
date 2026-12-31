@@ -288,6 +288,38 @@ public:
             'setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&',
             '(dpd2329_fb_trace("DPD2329-FB: A3 set-digital-mode\\n"), setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess) &&',
         ),
+        (
+            'void kickSwapQueue() override {',
+            'void kickSwapQueue() override {\n        static uint32_t dk=0; if(++dk<=6u) dpd2329_fb_trace("DPD2329-FB: K0 kickSwapQueue\\n");',
+        ),
+        (
+            'if(enabled!=1 || !logicalPmReady() || !bootMapping || !primary){stat(3);return;}',
+            'if(enabled!=1 || !logicalPmReady() || !bootMapping || !primary){static uint32_t d=0;if(++d<=4u)dpd2329_fb_trace("DPD2329-FB: K1 disabled/pm\\n");stat(3);return;}',
+        ),
+        (
+            'if(transferred) {',
+            'if(transferred) {static uint32_t dt=0;if(++dt<=4u)dpd2329_fb_trace("DPD2329-FB: K2 already-xfer\\n");',
+        ),
+        (
+            'if(!request){stat(4);return;}',
+            'if(!request){static uint32_t dn=0;if(++dn<=4u)dpd2329_fb_trace("DPD2329-FB: K3 no-req\\n");stat(4);return;}',
+        ),
+        (
+            'if(!isValidated(request)) {',
+            'if(!isValidated(request)) {static uint32_t dv=0;if(++dv<=4u)dpd2329_fb_trace("DPD2329-FB: K4 not-val\\n");',
+        ),
+        (
+            'if(presentNotDue(request))return;',
+            'if(presentNotDue(request)){static uint32_t dp=0;if(++dp<=4u)dpd2329_fb_trace("DPD2329-FB: K5 not-due\\n");return;}',
+        ),
+        (
+            'if(!surface->metaCast("IOSurface"))return;',
+            'if(!surface->metaCast("IOSurface")){static uint32_t ds=0;if(++ds<=4u)dpd2329_fb_trace("DPD2329-FB: K6 no-surf\\n");return;}',
+        ),
+        (
+            'if(!vsyncTimer || vsyncArmed || !vsyncWanted())return;',
+            'if(!vsyncTimer || vsyncArmed || !vsyncWanted()){static uint32_t da=0;if(++da<=6u)dpd2329_fb_trace(!vsyncTimer?"DPD2329-FB: AV no-timer\\n":vsyncArmed?"DPD2329-FB: AV armed\\n":"DPD2329-FB: AV not-wanted\\n");return;}',
+        ),
     ]
     for old, new in patches:
         require(src_text.count(old) == 1, f"breadcrumb anchor count != 1: {old[:60]}")

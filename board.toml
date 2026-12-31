@@ -102,6 +102,8 @@ kernel_args = [
 # 5. SkyLight ___WSSystemCanCompositeWithMetal_block_invoke (.01+0x24dfe68): never abort, set metal_lovin=0
 #    (reached from set_ca_window_shadows_enabled inside activate_compositor_sw).
 # 6. QuartzCore compression switches (.03+0x5d2b03c/270/564/62c): always return 0 (uncompressed BGRA).
+# 7. QuartzCore CA::OGL::prepare_layers_roi (.03+0x5b6ce84): skip unfinalized backdrop invalidations
+#    (b 0x18df6cf48) instead of asserting or dereferencing NULL [x9+0x258] at 0x18df6cea0.
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
   "dyld_shared_cache_arm64e.01,2437098,01030054,1f2003d5",
@@ -112,6 +114,7 @@ text_fixups = [
   "dyld_shared_cache_arm64e.03,5d2b270,fd7bbfa9fd030091,00008052ff0f5fd6",
   "dyld_shared_cache_arm64e.03,5d2b564,28c62ff0081944f9,00008052c0035fd6",
   "dyld_shared_cache_arm64e.03,5d2b62c,28c62ff0081143f9,00008052c0035fd6",
+  "dyld_shared_cache_arm64e.03,5b6ce84,8a782036,31000014",
 ]
 
 [payload.adt]
