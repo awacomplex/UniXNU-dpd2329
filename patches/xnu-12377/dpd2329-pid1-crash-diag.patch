@@ -104,24 +104,3 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  		} else {
  			prefix_str = "initproc failed to start";
  		}
-@@ -2046,6 +2046,20 @@ proc_prepareexit(proc_t p, int rv, boolean_t perf_notify)
- 	boot_progress_exit(proc_getpid(p),p->p_name,rv,
- 	    p->p_exit_reason ? p->p_exit_reason->osr_namespace : 0,
- 	    p->p_exit_reason ? p->p_exit_reason->osr_code : 0);
-+	if (p == current_proc() && strncmp(p->p_comm, "WindowServer", 12) == 0) {
-+		static int dpd2329_ws_dumped = 0;
-+		if (dpd2329_ws_dumped < 2) {
-+			dpd2329_ws_dumped++;
-+			extern void dpd2329_pstore_puts(const char *s);
-+			extern void dpd2329_dump_user_crash(void);
-+			os_reason_t wr = p->p_exit_reason;
-+			char whdr[160];
-+			snprintf(whdr, sizeof(whdr), "\nDPD2329-WS-EXIT: pid=%d status=%#x reason=%u:%llu\n",
-+			    proc_getpid(p), rv, wr ? wr->osr_namespace : 0u, wr ? (unsigned long long)wr->osr_code : 0ULL);
-+			dpd2329_pstore_puts(whdr);
-+			dpd2329_dump_user_crash();
-+		}
-+	}
- 
- 	if (p->p_crash_behavior != 0 || p == initproc) {
- 		proc_handle_critical_exit(p, rv);
