@@ -66,8 +66,9 @@ public:
         derive_mac(mac);
         if (!IOEthernetController::start(provider)) return false;
         OSDictionary *media = OSDictionary::withCapacity(1);
-        IONetworkMedium *m = IONetworkMedium::medium(IOMediumType(kIOMediumEthernet1000BaseT | kIOMediumOptionFullDuplex),
-                                                     1000ULL * 1000 * 1000);
+        IONetworkMedium *m = IONetworkMedium::medium(
+            static_cast<IOMediumType>(static_cast<UInt32>(kIOMediumEthernet1000BaseT) | static_cast<UInt32>(kIOMediumOptionFullDuplex)),
+            1000ULL * 1000 * 1000);
         bool ok = media && m && IONetworkMedium::addMedium(media, m) && publishMediumDictionary(media);
         medium = ok ? IONetworkMedium::getMediumWithType(getMediumDictionary(), m->getType()) : nullptr;
         OSSafeReleaseNULL(m);
