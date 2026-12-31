@@ -326,12 +326,64 @@ void native_legacy_vsync_observed(unsigned event, unsigned hz) {
     if (event == 1) __atomic_add_fetch(&native_legacy_vsync_sent, 1u, __ATOMIC_RELAXED);
 }
 
+extern volatile int dpd2329_software_aes_state;
+extern volatile int dpd2329_ethernet_state;
+
+static void busy_report_thread(void *, wait_result_t) {
+    char last[360] = "";
+    for (unsigned round = 1; round <= 30; ++round) {
+        IOSleep(10000);
+        IOService *root = IOService::getServiceRoot();
+        const UInt32 busy = root ? root->getBusyState() : 0;
+        char line[360];
+        int at = snprintf(line, sizeof(line), "DPD2329-BUSY: r=%u n=%u", round, (unsigned)busy);
+        unsigned shown = 0;
+        if (busy) {
+            if (IORegistryIterator *it = IORegistryIterator::iterateOver(gIOServicePlane, kIORegistryIterateRecursively)) {
+                while (OSObject *obj = it->getNextObject()) {
+                    IOService *svc = OSDynamicCast(IOService, obj);
+                    if (!svc || !svc->getBusyState()) continue;
+                    bool busyChild = false;
+                    if (OSIterator *children = svc->getChildIterator(gIOServicePlane)) {
+                        while (OSObject *child = children->getNextObject()) {
+                            IOService *c = OSDynamicCast(IOService, child);
+                            if (c && c->getBusyState()) { busyChild = true; break; }
+                        }
+                        children->release();
+                    }
+                    if (busyChild) continue;
+                    if (at < (int)sizeof(line) - 4) {
+                        const char *nm = svc->getName();
+                        const char *cl = svc->getMetaClass() ? svc->getMetaClass()->getClassName() : "?";
+                        at += snprintf(line + at, sizeof(line) - at, " %s(%s,%u,%c)",
+                                       nm ? nm : "?", cl ? cl : "?",
+                                       (unsigned)svc->getBusyState(),
+                                       (svc->getState() & kIOServiceMatchedState) ? 'm' : '-');
+                    }
+                    if (++shown >= 6) break;
+                }
+                it->release();
+            }
+        }
+        if (strcmp(line, last) != 0) {
+            strlcpy(last, line, sizeof(last));
+            if (at < (int)sizeof(line) - 2) {
+                line[at++] = '\n';
+                line[at] = '\0';
+            }
+            fb_log(line);
+        }
+        if (!busy && round > 3) break;
+    }
+    thread_terminate(current_thread());
+}
+
 // Called periodically from dpd2329_ufs_heartbeat or standalone display stats dump.
 void dpd2329_fb_report_stats(void) {
     if (!gDisplayStarted) return;
     uint32_t seq = __atomic_add_fetch(&gDisplayHbCount, 1u, __ATOMIC_RELAXED);
     if ((seq % 2u) != 1u) return; // every 10s
-    char msg[224];
+    char msg[240];
     uint32_t f0 = 0, f2 = 0, f3 = 0, f4 = 0, f8 = 0, f9 = 0;
     if (&native_legacy_formats) {
         f0 = native_legacy_formats[0];
@@ -342,8 +394,10 @@ void dpd2329_fb_report_stats(void) {
         f9 = native_legacy_formats[9];
     }
     snprintf(msg, sizeof(msg),
-             "DPD2329-FBSTAT: st=%u cli=%u/%d acc=%u rej=%u frm=%u xfer=%u vs=%u/%u/%u fmt=%u/%u no=%u:%08x cpu=%u/%u cp=%llu(%lluus)\n",
-             native_legacy_stage, native_legacy_client_calls, native_legacy_client_status,
+             "DPD2329-FBSTAT: st=%u aes=%d eth=%d cli=%u/%d acc=%u rej=%u frm=%u xfer=%u vs=%u/%u/%u fmt=%u/%u no=%u:%08x cpu=%u/%u cp=%llu(%lluus)\n",
+             native_legacy_stage,
+             (int)dpd2329_software_aes_state, (int)dpd2329_ethernet_state,
+             native_legacy_client_calls, native_legacy_client_status,
              native_legacy_swap_accepted, native_legacy_swap_rejected,
              native_legacy_frame_count, native_legacy_transfer_calls,
              native_legacy_vsync_hz, native_legacy_vsync_arms, native_legacy_vsync_sent,
@@ -367,6 +421,12 @@ void dpd2329_legacy_display_start(void) {
     extern void dpd2329_ethernet_start(void);
     dpd2329_software_aes_start();
     dpd2329_ethernet_start();
+    {
+        thread_t bth = nullptr;
+        if (kernel_thread_start(busy_report_thread, nullptr, &bth) == KERN_SUCCESS) {
+            thread_deallocate(bth);
+        }
+    }
 
     int mfg_st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
     int ioav_st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");

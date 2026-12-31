@@ -4,6 +4,7 @@
 // or IO80211Interface; without one, clocksyncd gets no clock and WindowServer stalls.
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
+#include <kern/thread.h>
 #include <libkern/OSKextLib.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSMetaClass.h>
@@ -55,6 +56,12 @@ static void derive_mac(uint8_t out[6]) {
     out[5] = static_cast<uint8_t>((h >> 16) & 0xffu);
 }
 
+static uint32_t gEn0Up = 1;
+static volatile uint32_t gGetMacCalls = 0;
+static volatile uint32_t gEnableCalls = 0;
+static volatile uint32_t gOutputCalls = 0;
+static volatile uint32_t gFilterCalls = 0;
+
 class Dpd2329Ethernet : public IOEthernetController {
     OSDeclareDefaultStructors(Dpd2329Ethernet)
     IOEthernetInterface *iface = nullptr;
@@ -64,7 +71,11 @@ public:
     UInt32 getFeatures() const override { return kIONetworkFeatureNoBSDWait; }
     bool start(IOService *provider) override {
         derive_mac(mac);
-        if (!IOEthernetController::start(provider)) return false;
+        net_log("DPD2329-NET: start enter\n");
+        if (!IOEthernetController::start(provider)) {
+            net_log("DPD2329-NET: super::start failed\n");
+            return false;
+        }
         OSDictionary *media = OSDictionary::withCapacity(1);
         IONetworkMedium *m = IONetworkMedium::medium(
             static_cast<IOMediumType>(static_cast<UInt32>(kIOMediumEthernet1000BaseT) | static_cast<UInt32>(kIOMediumOptionFullDuplex)),
@@ -73,13 +84,22 @@ public:
         medium = ok ? IONetworkMedium::getMediumWithType(getMediumDictionary(), m->getType()) : nullptr;
         OSSafeReleaseNULL(m);
         OSSafeReleaseNULL(media);
-        if (!ok || !medium || !setSelectedMedium(medium)) return false;
+        if (!ok || !medium || !setSelectedMedium(medium)) {
+            net_log("DPD2329-NET: medium setup failed\n");
+            return false;
+        }
         setProperty("IOBuiltin", true);
-        if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&iface), false)) return false;
+        net_log("DPD2329-NET: calling attachInterface\n");
+        if (!attachInterface(reinterpret_cast<IONetworkInterface **>(&iface), false)) {
+            net_log("DPD2329-NET: attachInterface failed\n");
+            return false;
+        }
+        net_log("DPD2329-NET: attachInterface ok, registering iface\n");
         iface->registerService();
         return true;
     }
     void stop(IOService *provider) override {
+        net_log("DPD2329-NET: stop\n");
         if (iface) {
             detachInterface(iface);
             OSSafeReleaseNULL(iface);
@@ -87,25 +107,70 @@ public:
         IOEthernetController::stop(provider);
     }
     IOReturn getHardwareAddress(IOEthernetAddress *out) override {
+        uint32_t n = __atomic_add_fetch(&gGetMacCalls, 1u, __ATOMIC_RELAXED);
+        if (n <= 3u) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "DPD2329-NET: getMac #%u\n", n);
+            net_log(msg);
+        }
         if (!out) return kIOReturnBadArgument;
         memcpy(out->bytes, mac, sizeof(mac));
         return kIOReturnSuccess;
     }
     IOReturn enable(IONetworkInterface *) override {
-        setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+        uint32_t n = __atomic_add_fetch(&gEnableCalls, 1u, __ATOMIC_RELAXED);
+        char msg[80];
+        snprintf(msg, sizeof(msg), "DPD2329-NET: enable #%u enter up=%u\n", n, gEn0Up);
+        net_log(msg);
+        if (gEn0Up) {
+            setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 1000ULL * 1000 * 1000);
+        } else {
+            setLinkStatus(kIONetworkLinkValid, nullptr);
+        }
+        net_log("DPD2329-NET: enable done\n");
         return kIOReturnSuccess;
     }
     IOReturn disable(IONetworkInterface *) override {
+        net_log("DPD2329-NET: disable enter\n");
         setLinkStatus(kIONetworkLinkValid, nullptr);
+        net_log("DPD2329-NET: disable done\n");
         return kIOReturnSuccess;
     }
     UInt32 outputPacket(mbuf_t pkt, void *) override {
+        uint32_t n = __atomic_add_fetch(&gOutputCalls, 1u, __ATOMIC_RELAXED);
+        if (n <= 5u) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "DPD2329-NET: tx #%u enter\n", n);
+            net_log(msg);
+        }
         freePacket(pkt);
+        if (n <= 5u) net_log("DPD2329-NET: tx freed\n");
         return ENOBUFS;
     }
-    IOReturn setPromiscuousMode(bool) override { return kIOReturnSuccess; }
-    IOReturn setMulticastMode(bool) override { return kIOReturnSuccess; }
-    IOReturn setMulticastList(IOEthernetAddress *, UInt32) override { return kIOReturnSuccess; }
+    IOReturn setPromiscuousMode(bool on) override {
+        if (__atomic_add_fetch(&gFilterCalls, 1u, __ATOMIC_RELAXED) <= 6u) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "DPD2329-NET: promisc=%d\n", on ? 1 : 0);
+            net_log(msg);
+        }
+        return kIOReturnSuccess;
+    }
+    IOReturn setMulticastMode(bool on) override {
+        if (__atomic_add_fetch(&gFilterCalls, 1u, __ATOMIC_RELAXED) <= 6u) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "DPD2329-NET: mcast=%d\n", on ? 1 : 0);
+            net_log(msg);
+        }
+        return kIOReturnSuccess;
+    }
+    IOReturn setMulticastList(IOEthernetAddress *, UInt32 count) override {
+        if (__atomic_add_fetch(&gFilterCalls, 1u, __ATOMIC_RELAXED) <= 6u) {
+            char msg[64];
+            snprintf(msg, sizeof(msg), "DPD2329-NET: mlist n=%u\n", (unsigned)count);
+            net_log(msg);
+        }
+        return kIOReturnSuccess;
+    }
     void copyMac(uint8_t out[6]) const { memcpy(out, mac, 6); }
 };
 
@@ -113,16 +178,7 @@ OSDefineMetaClassAndStructors(Dpd2329Ethernet, IOEthernetController)
 
 static Dpd2329Ethernet *gEn0 = nullptr;
 
-extern "C" void dpd2329_ethernet_start(void) {
-    unsigned enabled = 1;
-    PE_parse_boot_argn("dpd2329-en0", &enabled, sizeof(enabled));
-    if (!enabled) {
-        net_log("DPD2329-NET: disabled by boot-arg\n");
-        return;
-    }
-    if (__atomic_load_n(&dpd2329_ethernet_state, __ATOMIC_ACQUIRE) != 0) {
-        return;
-    }
+static void ethernet_register_worker(void) {
     const OSReturn loaded = OSKextLoadKextWithIdentifier("com.apple.iokit.IONetworkingFamily");
     if (loaded != kOSReturnSuccess && loaded != kOSKextReturnStartStopError) {
         dpd2329_ethernet_state = -1;
@@ -166,12 +222,44 @@ extern "C" void dpd2329_ethernet_start(void) {
         return;
     }
     ctrl->registerService();
+    ctrl->retain();
     gEn0 = ctrl;
     dpd2329_ethernet_state = 1;
     uint8_t m[6] = {};
     ctrl->copyMac(m);
     char msg[128];
-    snprintf(msg, sizeof(msg), "DPD2329-NET: en0 registered OK! mac=%02x:%02x:%02x:%02x:%02x:%02x\n",
-             m[0], m[1], m[2], m[3], m[4], m[5]);
+    snprintf(msg, sizeof(msg), "DPD2329-NET: en0 registered OK! mac=%02x:%02x:%02x:%02x:%02x:%02x up=%u\n",
+             m[0], m[1], m[2], m[3], m[4], m[5], gEn0Up);
     net_log(msg);
+}
+
+static void ethernet_thread(void *, wait_result_t) {
+    ethernet_register_worker();
+    thread_terminate(current_thread());
+}
+
+extern "C" void dpd2329_ethernet_start(void) {
+    unsigned enabled = 1;
+    PE_parse_boot_argn("dpd2329-en0", &enabled, sizeof(enabled));
+    if (!enabled) {
+        net_log("DPD2329-NET: disabled by boot-arg\n");
+        return;
+    }
+    unsigned up = 1;
+    PE_parse_boot_argn("dpd2329-en0-up", &up, sizeof(up));
+    gEn0Up = up ? 1u : 0u;
+    if (__atomic_load_n(&dpd2329_ethernet_state, __ATOMIC_ACQUIRE) != 0) {
+        return;
+    }
+    unsigned async = 1;
+    PE_parse_boot_argn("dpd2329-en0-async", &async, sizeof(async));
+    if (async) {
+        thread_t th = nullptr;
+        if (kernel_thread_start(ethernet_thread, nullptr, &th) == KERN_SUCCESS) {
+            thread_deallocate(th);
+            net_log("DPD2329-NET: async worker started\n");
+            return;
+        }
+    }
+    ethernet_register_worker();
 }
