@@ -55,14 +55,21 @@ volatile uint64_t dpd2329_ufs_bytes = 0;
 volatile uint64_t dpd2329_ufs_last_lba = 0;
 volatile uint32_t dpd2329_ufs_last_blocks = 0;
 const char *volatile dpd2329_ufs_last_win = "-";
+volatile uint32_t dpd2329_io_active = 0;
+volatile uint32_t dpd2329_io_stage = 0;
+volatile uint32_t dpd2329_io_dir = 0;
+volatile uint32_t dpd2329_io_syncs = 0;
+volatile uint32_t dpd2329_io_bad = 0;
 }
 
 extern "C" void dpd2329_ufs_heartbeat(uint32_t ticks, unsigned long fb_va, unsigned long fb_bytes) {
-  char msg[192];
+  char msg[224];
   snprintf(msg, sizeof(msg),
-           "DPD2329-HB: t=%us fb=0x%lx/%lu r=%u w=%u req=%u bytes=%lluMiB errs=%u last=%s:%llu+%u\n",
-           ticks / 2U, fb_va, fb_bytes,
+           "DPD2329-HB: t=%us r=%u w=%u req=%u syn=%u bad=%u act=%u st=%u/%u b=%lluMiB e=%u last=%s:%llu+%u\n",
+           ticks / 2U,
            dpd2329_ufs_reads, dpd2329_ufs_writes, dpd2329_ufs_block_requests,
+           dpd2329_io_syncs, dpd2329_io_bad, dpd2329_io_active,
+           dpd2329_io_stage, dpd2329_io_dir,
            static_cast<unsigned long long>(dpd2329_ufs_bytes >> 20),
            dpd2329_ufs_errors,
            dpd2329_ufs_last_win ? dpd2329_ufs_last_win : "-",
@@ -73,6 +80,8 @@ extern "C" void dpd2329_ufs_heartbeat(uint32_t ticks, unsigned long fb_va, unsig
   } else {
     printf("%s", msg);
   }
+  (void)fb_va;
+  (void)fb_bytes;
 }
 
 namespace {
@@ -1458,7 +1467,15 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
   IOReturn doFormatMedia(UInt64) APPLE_KEXT_OVERRIDE { return kIOReturnNotWritable; }
   UInt32 doGetFormatCapacities(UInt64 *, UInt32) const APPLE_KEXT_OVERRIDE { return 0; }
   IOReturn doLockUnlockMedia(bool) APPLE_KEXT_OVERRIDE { return kIOReturnUnsupported; }
-  IOReturn doSynchronizeCache(void) APPLE_KEXT_OVERRIDE { return kIOReturnSuccess; }
+  IOReturn doSynchronizeCache(void) APPLE_KEXT_OVERRIDE {
+    const uint32_t n = __atomic_fetch_add(&dpd2329_io_syncs, 1, __ATOMIC_RELAXED) + 1;
+    if (n <= 8 && &dpd2329_pstore_puts) {
+      char sb[64];
+      snprintf(sb, sizeof(sb), "DPD2329-SYNC#%u [%s]\n", n, fName);
+      dpd2329_pstore_puts(sb);
+    }
+    return kIOReturnSuccess;
+  }
   char *getVendorString(void) APPLE_KEXT_OVERRIDE { return const_cast<char *>("UniXNU"); }
   char *getProductString(void) APPLE_KEXT_OVERRIDE { return fProduct; }
   char *getRevisionString(void) APPLE_KEXT_OVERRIDE { return const_cast<char *>("3A"); }
@@ -1512,28 +1529,66 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
     return kIOReturnSuccess;
   }
   IOReturn setWriteCacheState(bool) APPLE_KEXT_OVERRIDE { return kIOReturnUnsupported; }
-  IOReturn doDiscard(UInt64, UInt64) APPLE_KEXT_OVERRIDE { return kIOReturnNotWritable; }
+  IOReturn doDiscard(UInt64 blk, UInt64 cnt) APPLE_KEXT_OVERRIDE {
+    if (&dpd2329_pstore_puts) {
+      char db[96];
+      snprintf(db, sizeof(db), "DPD2329-DISCARD [%s] %llu+%llu\n",
+               fName, static_cast<unsigned long long>(blk), static_cast<unsigned long long>(cnt));
+      dpd2329_pstore_puts(db);
+    }
+    return kIOReturnNotWritable;
+  }
 
   IOReturn doAsyncReadWrite(IOMemoryDescriptor *buffer, UInt64 block, UInt64 nblks,
                             IOStorageAttributes *,
                             IOStorageCompletion *completion) APPLE_KEXT_OVERRIDE {
     if (!buffer || !completion || !completion->action || nblks == 0) {
+      const uint32_t b = __atomic_fetch_add(&dpd2329_io_bad, 1, __ATOMIC_RELAXED) + 1;
+      if (b <= 8 && &dpd2329_pstore_puts) {
+        dpd2329_pstore_puts("DPD2329-BAD: null/zero\n");
+      }
       return kIOReturnBadArgument;
     }
     if (!fOnline || !gHost.utpReady) {
+      const uint32_t b = __atomic_fetch_add(&dpd2329_io_bad, 1, __ATOMIC_RELAXED) + 1;
+      if (b <= 8 && &dpd2329_pstore_puts) {
+        dpd2329_pstore_puts("DPD2329-BAD: notready\n");
+      }
       return kIOReturnNotReady;
     }
     if (block >= fBlocks || nblks > fBlocks - block || nblks > 0xFFFFFFFFULL / 4096ULL ||
         buffer->getLength() < nblks * 4096ULL) {
+      const uint32_t b = __atomic_fetch_add(&dpd2329_io_bad, 1, __ATOMIC_RELAXED) + 1;
+      if (b <= 8 && &dpd2329_pstore_puts) {
+        char bb[128];
+        snprintf(bb, sizeof(bb), "DPD2329-BAD: range [%s] %llu+%llu len=%llu\n",
+                 fName, static_cast<unsigned long long>(block),
+                 static_cast<unsigned long long>(nblks),
+                 static_cast<unsigned long long>(buffer->getLength()));
+        dpd2329_pstore_puts(bb);
+      }
       return kIOReturnBadArgument;
     }
-    const bool isWrite = (buffer->getDirection() == kIODirectionOut);
+    const uint32_t dirRaw = static_cast<uint32_t>(buffer->getDirection());
+    const bool isWrite = (dirRaw == kIODirectionOut);
     if (isWrite && !fWritable) {
+      __atomic_fetch_add(&dpd2329_io_bad, 1, __ATOMIC_RELAXED);
       return kIOReturnNotWritable;
     }
-    if (!isWrite && buffer->getDirection() != kIODirectionIn) {
+    if (!isWrite && dirRaw != kIODirectionIn) {
+      const uint32_t b = __atomic_fetch_add(&dpd2329_io_bad, 1, __ATOMIC_RELAXED) + 1;
+      if (b <= 8 && &dpd2329_pstore_puts) {
+        char bb[96];
+        snprintf(bb, sizeof(bb), "DPD2329-BAD: dir=%u [%s] %llu+%llu\n",
+                 dirRaw, fName, static_cast<unsigned long long>(block),
+                 static_cast<unsigned long long>(nblks));
+        dpd2329_pstore_puts(bb);
+      }
       return kIOReturnBadArgument;
     }
+    __atomic_fetch_add(&dpd2329_io_active, 1, __ATOMIC_RELAXED);
+    dpd2329_io_dir = isWrite ? 1U : 0U;
+    dpd2329_io_stage = 1;
     const uint32_t req =
         __atomic_fetch_add(&dpd2329_ufs_block_requests, 1, __ATOMIC_RELAXED) + 1;
     dpd2329_ufs_last_win = fName;
@@ -1557,21 +1612,27 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
       const uint32_t chunk = count * 4096U;
       const uint64_t lba = fBaseLba + block + done / 4096ULL;
 
+      dpd2329_io_stage = 2;
       IOLockLock(gHost.utpGate);
       bool ok = false;
       if (isWrite) {
+        dpd2329_io_stage = 3;
         if (buffer->readBytes(done, gHost.dataPtr, chunk) == chunk) {
+          dpd2329_io_stage = 4;
           ok = gHost.writeBlocksLocked(lba, count, gHost.dataPtr);
         } else {
           result = kIOReturnIOError;
         }
       } else {
+        dpd2329_io_stage = 5;
         ok = gHost.readBlocksLocked(lba, count, nullptr);
+        dpd2329_io_stage = 6;
         if (ok && buffer->writeBytes(done, gHost.dataPtr, chunk) != chunk) {
           ok = false;
           result = kIOReturnIOError;
         }
       }
+      dpd2329_io_stage = 7;
       IOLockUnlock(gHost.utpGate);
       if (!ok) {
         if (result == kIOReturnSuccess) result = kIOReturnError;
@@ -1579,7 +1640,10 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
       }
       done += chunk;
     }
+    dpd2329_io_stage = 8;
     completion->action(completion->target, completion->parameter, result, done);
+    dpd2329_io_stage = 9;
+    __atomic_fetch_sub(&dpd2329_io_active, 1, __ATOMIC_RELAXED);
     return kIOReturnSuccess;
   }
 
