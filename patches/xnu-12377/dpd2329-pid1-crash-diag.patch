@@ -95,14 +95,12 @@ diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
 diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
 --- a/bsd/kern/kern_exit.c
 +++ b/bsd/kern/kern_exit.c
-@@ -2413,6 +2413,10 @@
- 			}
+@@ -1995,6 +1995,8 @@
+ 			prefix_str = "LTE preinit process exited";
+ 		} else if (initproc_spawned) {
+ 			prefix_str = "initproc exited";
++			extern void dpd2329_dump_user_crash(void);
++			dpd2329_dump_user_crash();
+ 		} else {
+ 			prefix_str = "initproc failed to start";
  		}
- 	}
-+	if (pid == 1) {
-+		extern void dpd2329_dump_user_crash(void);
-+		dpd2329_dump_user_crash();
-+	}
- 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
- 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
- 	    pid, exitval, 0, 0, 0);
