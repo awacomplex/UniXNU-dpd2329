@@ -45,6 +45,7 @@ extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
 extern "C" {
 volatile uint32_t dpd2329_ufs_stage = 0;
 volatile uint32_t dpd2329_ufs_reads = 0;
+volatile uint32_t dpd2329_ufs_writes = 0;
 volatile uint32_t dpd2329_ufs_errors = 0;
 volatile uint32_t dpd2329_ufs_version = 0;
 volatile uint32_t dpd2329_ufs_hcs = 0;
@@ -57,9 +58,9 @@ const char *volatile dpd2329_ufs_last_win = "-";
 }
 
 extern "C" void dpd2329_ufs_heartbeat(uint32_t ticks, unsigned long fb_va, unsigned long fb_bytes) {
-  ufslog("DPD2329-HB: t=%us fb=0x%lx/%lu reads=%u req=%u bytes=%lluMiB errs=%u last=%s:%llu+%u\n",
+  ufslog("DPD2329-HB: t=%us fb=0x%lx/%lu r=%u w=%u req=%u bytes=%lluMiB errs=%u last=%s:%llu+%u\n",
          ticks / 2U, fb_va, fb_bytes,
-         dpd2329_ufs_reads, dpd2329_ufs_block_requests,
+         dpd2329_ufs_reads, dpd2329_ufs_writes, dpd2329_ufs_block_requests,
          static_cast<unsigned long long>(dpd2329_ufs_bytes >> 20),
          dpd2329_ufs_errors,
          dpd2329_ufs_last_win ? dpd2329_ufs_last_win : "-",
@@ -166,6 +167,7 @@ constexpr uint32_t kUpiuQueryResponse = 0x36;
 constexpr uint32_t kUpiuQueryFuncRead = 0x01;
 constexpr uint32_t kUpiuQueryFuncWrite = 0x81;
 constexpr uint32_t kUpiuCmdFlagsRead = 0x40;
+constexpr uint32_t kUpiuCmdFlagsWrite = 0x20;
 
 constexpr uint32_t kQueryReadDesc = 0x01;
 constexpr uint32_t kQueryReadFlag = 0x05;
@@ -182,6 +184,7 @@ constexpr uint32_t kUicLinkStartup = 0x16;
 
 constexpr uint32_t kUtpNoData = 0x00000000;
 constexpr uint32_t kUtpDeviceToHost = 0x04000000;
+constexpr uint32_t kUtpHostToDevice = 0x02000000;
 constexpr uint32_t kUtpReqDescIntCmd = 0x01000000;
 constexpr uint32_t kOcsInvalid = 0x0F;
 constexpr uint32_t kOcsMask = 0x0F;
@@ -444,6 +447,7 @@ bool nameEqualsAscii(const uint8_t *utf16, const char *ascii) {
 struct WindowInfo {
   const char *name;
   bool valid;
+  bool writable;
   uint64_t baseLba;
   uint64_t blocks;
 };
@@ -474,11 +478,15 @@ struct MtkUfsHost {
   uint8_t lastSenseKey = 0xFF;
   bool utpReady = false;
 
-  WindowInfo windows[3] = {
-      {"OS", false, 0, 0},
-      {"SystemOS", false, 0, 0},
-      {"App", false, 0, 0},
+  WindowInfo windows[4] = {
+      {"OS", false, false, 0, 0},
+      {"SystemOS", false, false, 0, 0},
+      {"App", false, false, 0, 0},
+      {"Data", false, true, 0, 0},
   };
+  bool dataWritableVerified = false;
+  uint64_t dataFirstLba = 0;
+  uint64_t dataLastLba = 0;
 
   uint8_t *utrdAt(unsigned tag) const { return hostPtr + kTrdOffset + tag * kTrdSize; }
   uint8_t *ucdAt(unsigned tag) const { return hostPtr + kUcdOffset + tag * kUcdStride; }
@@ -1063,6 +1071,64 @@ struct MtkUfsHost {
     return true;
   }
 
+  bool writeBlocksLocked(uint64_t lba, uint32_t blocks, const void *in) {
+    lastSenseKey = 0xFF;
+    // Triple hard safety fence: ONLY the verified Data window inside sdc94 is ever writable.
+    if (!dataWritableVerified || !utpReady || !blockSize || !in || blocks == 0 || blocks > 0xFFFFU) {
+      return false;
+    }
+    if (lba < dataFirstLba || lba > dataLastLba || blocks > dataLastLba - lba + 1ULL) {
+      ufslog("DPD2329-UFS: WRITE REFUSED lba=%llu+%u outside Data [%llu..%llu]\n",
+             static_cast<unsigned long long>(lba), blocks,
+             static_cast<unsigned long long>(dataFirstLba),
+             static_cast<unsigned long long>(dataLastLba));
+      return false;
+    }
+    if (lba <= kTargetFirstLba || lba > kTargetLastLba || blocks > kTargetLastLba - lba + 1ULL) {
+      return false;
+    }
+    if (lba > 0xFFFFFFFFULL || blocks - 1ULL > 0xFFFFFFFFULL - lba) {
+      return false;
+    }
+    const uint64_t bytes64 = static_cast<uint64_t>(blocks) * blockSize;
+    if (bytes64 == 0 || bytes64 > kDataBytes || bytes64 > 0xFFFFFFFFULL) {
+      return false;
+    }
+    const uint32_t bytes = static_cast<uint32_t>(bytes64);
+    memmove(dataPtr, in, bytes);
+
+    const unsigned tag = 0;
+    uint8_t *ucd = ucdAt(tag);
+    bzero(ucd, kUcdPayload);
+    ucd[0] = kUpiuCommand;
+    ucd[1] = kUpiuCmdFlagsWrite;
+    ucd[2] = kUserLun;
+    ucd[3] = static_cast<uint8_t>(tag);
+    putBe32(ucd + 12, bytes);
+    uint8_t *cdb = ucd + 16;
+    cdb[0] = 0x2A;  // WRITE(10)
+    cdb[2] = static_cast<uint8_t>(lba >> 24);
+    cdb[3] = static_cast<uint8_t>(lba >> 16);
+    cdb[4] = static_cast<uint8_t>(lba >> 8);
+    cdb[5] = static_cast<uint8_t>(lba);
+    cdb[7] = static_cast<uint8_t>(blocks >> 8);
+    cdb[8] = static_cast<uint8_t>(blocks);
+
+    uint32_t ocs = kOcsInvalid;
+    if (!runUtp(tag, utpCmdType(false), kUtpHostToDevice, bytes, 5000, &ocs) || ocs != 0) {
+      return false;
+    }
+    const uint8_t *rsp = ucd + kUpiuResponseOffset;
+    if (rsp[0] != 0x21 || rsp[2] != kUserLun || rsp[3] != tag || rsp[6] != 0 || rsp[7] != 0) {
+      dpd2329_ufs_errors = dpd2329_ufs_errors + 1;
+      ufslog("DPD2329-UFS: WRITE(10) lba=%llu blocks=%u rsp=%02x scsi=%02x\n",
+             static_cast<unsigned long long>(lba), blocks, rsp[6], rsp[7]);
+      return false;
+    }
+    dpd2329_ufs_writes = dpd2329_ufs_writes + 1;
+    return true;
+  }
+
   bool readBlocks(uint64_t lba, uint32_t blocks, void *out) {
     IOLockLock(utpGate);
     const bool ok = readBlocksLocked(lba, blocks, out);
@@ -1181,11 +1247,16 @@ struct MtkUfsHost {
              name, static_cast<unsigned long long>(off),
              static_cast<unsigned long long>(sz), flags);
       if ((off % 4096ULL) || (sz % 4096ULL) || sz == 0 || off < 4096ULL ||
-          off > partBytes || sz > partBytes - off || !(flags & 1U)) {
+          off > partBytes || sz > partBytes - off) {
         continue;
       }
       for (WindowInfo &w : windows) {
         if (strcmp(name, w.name) != 0 || w.valid) {
+          continue;
+        }
+        const uint32_t reqFlag = w.writable ? 2U : 1U;
+        if (!(flags & reqFlag)) {
+          ufslog("DPD2329-UFS: %s rejected flags=%u (want %u)\n", w.name, flags, reqFlag);
           continue;
         }
         const uint64_t lba = kTargetFirstLba + off / 4096ULL;
@@ -1204,8 +1275,14 @@ struct MtkUfsHost {
         w.valid = true;
         w.baseLba = lba;
         w.blocks = nxBlocks;
-        ufslog("DPD2329-UFS: verified %s APFS lba=%llu blocks=%llu (%llu MiB)\n",
-               w.name, static_cast<unsigned long long>(w.baseLba),
+        if (w.writable) {
+          dataFirstLba = lba;
+          dataLastLba = lba + nxBlocks - 1ULL;
+          dataWritableVerified = true;
+        }
+        ufslog("DPD2329-UFS: verified %s APFS (%s) lba=%llu blocks=%llu (%llu MiB)\n",
+               w.name, w.writable ? "RW" : "RO",
+               static_cast<unsigned long long>(w.baseLba),
                static_cast<unsigned long long>(w.blocks),
                static_cast<unsigned long long>((w.blocks * 4096ULL) >> 20));
       }
@@ -1316,14 +1393,16 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
   const char *fName = "OS";
   uint64_t fBaseLba = 0;
   uint64_t fBlocks = 0;
+  bool fWritable = false;
   bool fOnline = false;
   char fProduct[32] = "DPD2329-UFS";
 
  public:
-  void configureWindow(const char *name, uint64_t baseLba, uint64_t blocks) {
+  void configureWindow(const char *name, uint64_t baseLba, uint64_t blocks, bool writable) {
     fName = name;
     fBaseLba = baseLba;
     fBlocks = blocks;
+    fWritable = writable;
     snprintf(fProduct, sizeof(fProduct), "DPD2329-%s", name);
   }
 
@@ -1391,7 +1470,7 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
   }
   IOReturn reportWriteProtection(bool *isWriteProtected) APPLE_KEXT_OVERRIDE {
     if (!isWriteProtected) return kIOReturnBadArgument;
-    *isWriteProtected = true;
+    *isWriteProtected = !fWritable;
     return kIOReturnSuccess;
   }
   IOReturn getWriteCacheState(bool *enabled) APPLE_KEXT_OVERRIDE {
@@ -1415,8 +1494,12 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
         buffer->getLength() < nblks * 4096ULL) {
       return kIOReturnBadArgument;
     }
-    if (buffer->getDirection() != kIODirectionIn) {
+    const bool isWrite = (buffer->getDirection() == kIODirectionOut);
+    if (isWrite && !fWritable) {
       return kIOReturnNotWritable;
+    }
+    if (!isWrite && buffer->getDirection() != kIODirectionIn) {
+      return kIOReturnBadArgument;
     }
     const uint32_t req =
         __atomic_fetch_add(&dpd2329_ufs_block_requests, 1, __ATOMIC_RELAXED) + 1;
@@ -1425,8 +1508,8 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
     dpd2329_ufs_last_blocks = static_cast<uint32_t>(nblks);
     __atomic_fetch_add(&dpd2329_ufs_bytes, nblks * 4096ULL, __ATOMIC_RELAXED);
     if (req <= 24) {
-      ufslog("DPD2329-UFS: [%s] req=%u block=%llu nblks=%llu\n",
-             fName, req, static_cast<unsigned long long>(block),
+      ufslog("DPD2329-UFS: [%s] %s req=%u block=%llu nblks=%llu\n",
+             fName, isWrite ? "W" : "R", req, static_cast<unsigned long long>(block),
              static_cast<unsigned long long>(nblks));
     }
 
@@ -1442,10 +1525,19 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
       const uint64_t lba = fBaseLba + block + done / 4096ULL;
 
       IOLockLock(gHost.utpGate);
-      bool ok = gHost.readBlocksLocked(lba, count, nullptr);
-      if (ok && buffer->writeBytes(done, gHost.dataPtr, chunk) != chunk) {
-        ok = false;
-        result = kIOReturnIOError;
+      bool ok = false;
+      if (isWrite) {
+        if (buffer->readBytes(done, gHost.dataPtr, chunk) == chunk) {
+          ok = gHost.writeBlocksLocked(lba, count, gHost.dataPtr);
+        } else {
+          result = kIOReturnIOError;
+        }
+      } else {
+        ok = gHost.readBlocksLocked(lba, count, nullptr);
+        if (ok && buffer->writeBytes(done, gHost.dataPtr, chunk) != chunk) {
+          ok = false;
+          result = kIOReturnIOError;
+        }
       }
       IOLockUnlock(gHost.utpGate);
       if (!ok) {
@@ -1460,19 +1552,20 @@ class NativeMtkUfsBlock : public IOBlockStorageDevice {
 
   uint64_t windowSizeBytes() const { return fBlocks * 4096ULL; }
   const char *windowName() const { return fName; }
+  bool isWritable() const { return fWritable; }
 };
 
 OSDefineMetaClassAndStructors(NativeMtkUfsBlock, IOBlockStorageDevice)
 
 namespace {
 
-NativeMtkUfsBlock *gDevices[3] = {};
+NativeMtkUfsBlock *gDevices[4] = {};
 
 void markApfsMediaThread(void *, wait_result_t) {
-  bool marked[3] = {false, false, false};
+  bool marked[4] = {false, false, false, false};
   for (unsigned attempt = 0; attempt < 50; ++attempt) {
     unsigned remaining = 0;
-    for (unsigned i = 0; i < 3; ++i) {
+    for (unsigned i = 0; i < 4; ++i) {
       if (!gDevices[i] || marked[i]) continue;
       ++remaining;
       const uint64_t wantBytes = gDevices[i]->windowSizeBytes();
@@ -1509,11 +1602,13 @@ void markApfsMediaThread(void *, wait_result_t) {
         media->setProperty("Leaf", kOSBooleanTrue);
         media->setProperty("Content", "Apple_APFS_Container");
         media->setProperty("Content Hint", kApfsContentHint);
-        media->setProperty("Read-Only", kOSBooleanTrue);
+        media->setProperty("Read-Only", gDevices[i]->isWritable() ? kOSBooleanFalse : kOSBooleanTrue);
+        media->setProperty("Writable", gDevices[i]->isWritable() ? kOSBooleanTrue : kOSBooleanFalse);
         media->registerService();
         marked[i] = true;
-        ufslog("DPD2329-UFS: marked %s IOMedia (%llu bytes) as Apple_APFS_Container\n",
-               gDevices[i]->windowName(), static_cast<unsigned long long>(wantBytes));
+        ufslog("DPD2329-UFS: marked %s IOMedia (%llu bytes, %s) as Apple_APFS_Container\n",
+               gDevices[i]->windowName(), static_cast<unsigned long long>(wantBytes),
+               gDevices[i]->isWritable() ? "RW" : "RO");
         break;
       }
       it->release();
@@ -1534,7 +1629,7 @@ extern "C" bool dpd2329_ufs_bringup_and_publish(IOService *provider) {
     return false;
   }
   unsigned published = 0;
-  for (unsigned i = 0; i < 3; ++i) {
+  for (unsigned i = 0; i < 4; ++i) {
     if (!gHost.windows[i].valid) continue;
     NativeMtkUfsBlock *dev =
         OSDynamicCast(NativeMtkUfsBlock, OSMetaClass::allocClassWithName("NativeMtkUfsBlock"));
@@ -1542,7 +1637,8 @@ extern "C" bool dpd2329_ufs_bringup_and_publish(IOService *provider) {
       ufslog("DPD2329-UFS: alloc failed for %s\n", gHost.windows[i].name);
       continue;
     }
-    dev->configureWindow(gHost.windows[i].name, gHost.windows[i].baseLba, gHost.windows[i].blocks);
+    dev->configureWindow(gHost.windows[i].name, gHost.windows[i].baseLba,
+                         gHost.windows[i].blocks, gHost.windows[i].writable);
     if (!dev->init(nullptr) || !dev->attach(provider) || !dev->start(provider)) {
       ufslog("DPD2329-UFS: start failed for %s\n", gHost.windows[i].name);
       dev->release();
@@ -1550,8 +1646,8 @@ extern "C" bool dpd2329_ufs_bringup_and_publish(IOService *provider) {
     }
     gDevices[i] = dev;
     ++published;
-    ufslog("DPD2329-UFS: published window %s (lba=%llu blocks=%llu)\n",
-           gHost.windows[i].name,
+    ufslog("DPD2329-UFS: published window %s (%s lba=%llu blocks=%llu)\n",
+           gHost.windows[i].name, gHost.windows[i].writable ? "RW" : "RO",
            static_cast<unsigned long long>(gHost.windows[i].baseLba),
            static_cast<unsigned long long>(gHost.windows[i].blocks));
   }
@@ -1559,7 +1655,7 @@ extern "C" bool dpd2329_ufs_bringup_and_publish(IOService *provider) {
     return false;
   }
   dpd2329_ufs_stage = 10;
-  ufslog("DPD2329-UFS: stage 10 complete (%u window(s) published, read-only)\n", published);
+  ufslog("DPD2329-UFS: stage 10 complete (%u window(s) published)\n", published);
   thread_t th = nullptr;
   if (kernel_thread_start(markApfsMediaThread, nullptr, &th) == KERN_SUCCESS) {
     thread_deallocate(th);
@@ -1572,7 +1668,7 @@ extern "C" bool dpd2329_ufs_bringup_and_publish(IOService *provider) {
 #include <sys/types.h>
 
 namespace {
-bool isPinnedMacos27Uuid(const char *uuid) {
+bool isPinnedReadOnlyUuid(const char *uuid) {
   static const char *const kPinned[3] = {
       "84581E99-85BE-4957-AC53-2947E887B3E4",  // OS (Macintosh HD)
       "6678E466-2F88-4C56-9408-DC7361BAA0BA",  // Cryptex1,SystemOS
@@ -1584,6 +1680,11 @@ bool isPinnedMacos27Uuid(const char *uuid) {
     }
   }
   return false;
+}
+
+bool isPinnedAnyUuid(const char *uuid) {
+  return isPinnedReadOnlyUuid(uuid) ||
+         strcmp(uuid, "9B1E4C20-7D3A-4E81-A5B2-1234567890AB") == 0;  // persistent Data
 }
 
 bool chainReachesDpd2329Ufs(IOService *media) {
@@ -1627,7 +1728,7 @@ extern "C" int native_verified_block_root_authorized(dev_t device) {
     }
     OSString *uuid = OSDynamicCast(OSString, media->getProperty("UUID"));
     if (uuid && uuid->getLength() == 36 &&
-        isPinnedMacos27Uuid(uuid->getCStringNoCopy()) &&
+        isPinnedReadOnlyUuid(uuid->getCStringNoCopy()) &&
         chainReachesDpd2329Ufs(media)) {
       authorized = 1;
     }
@@ -1675,7 +1776,7 @@ extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *devi
       continue;
     }
     cand = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
-    if (!chainReachesDpd2329Ufs(media) || !isPinnedMacos27Uuid(uuid)) {
+    if (!chainReachesDpd2329Ufs(media) || !isPinnedAnyUuid(uuid)) {
       continue;
     }
     snprintf(candPath, sizeof(candPath), "/dev/%s", name->getCStringNoCopy());
