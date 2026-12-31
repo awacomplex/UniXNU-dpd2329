@@ -105,44 +105,72 @@ jobs:
 
           sl = "out/SkyLight"
           qc = "out/QuartzCore"
-          print("=== SKYLIGHT MATCHING SYMS ===")
-          sl_hits = dump_sym_list(sl, r"WSSystemCanComposite|WSCompositorActivate|WSCompositeDestinationCreateWithIOSurface|WSCanComposite|NoMetal|WSDisplayGet.*Format|compression")
-          for h in sl_hits[:60]:
-              print(" ", h)
-          print("=== SKYLIGHT DISASM ===")
-          for target in ("_WSSystemCanCompositeWithMetal", "_WSCompositorActivateDefault", "_WSCompositeDestinationCreateWithIOSurface"):
-              found = [h for h in sl_hits if h.endswith(" " + target) or h.endswith(" " + target + "+") or (" " + target + " ") in h]
-              if not found:
-                  # broader match
-                  found = [h for h in sl_hits if target in h]
-              print(f"\n--- TARGET: {target} (matches={len(found)}) ---")
-              for h in found[:2]:
-                  print("  SYM:", h)
-                  m = re.match(r"([0-9a-fA-F]+)\s+\S+\s+(\S+)", h.strip())
-                  if m:
-                      va = int(m.group(1), 16)
-                      fn, foff = va_to_file(va)
-                      print(f"  FILE: {fn}+{hex(foff) if foff is not None else '?'}")
-                      if fn and foff is not None:
-                          full = os.path.join(os.path.dirname(dsc), fn)
-                          with open(full, "rb") as f:
-                              f.seek(foff)
-                              print(f"  RAW[0..64]: {f.read(64).hex()}")
-                      print(dis_at(sl, va, 55)[:5000])
+          print("=== DSC MAPPINGS (.01 / .03) ===")
+          for a0, a1, name, foff in mappings:
+              if name in ("dyld_shared_cache_arm64e.01", "dyld_shared_cache_arm64e.03"):
+                  print(f"  {name}: va=[{hex(a0)}..{hex(a1)}) foff={hex(foff)}")
 
-          # Also search SkyLight for exact string "WSSystemCanCompositeWithMetal" or "WSCompositeDestinationCreateWithIOSurface"
-          print("\n=== SKYLIGHT STRING SEARCH ===")
+          def dump_fn(path, label, va, n_insns=80):
+              fn, foff = va_to_file(va)
+              print(f"\n--- {label} @ {hex(va)} -> {fn}+{hex(foff) if foff is not None else '?'} ---")
+              if fn and foff is not None:
+                  full = os.path.join(os.path.dirname(dsc), fn)
+                  with open(full, "rb") as f:
+                      f.seek(foff)
+                      print(f"  RAW[0..32]: {f.read(32).hex()}")
+              print(dis_at(path, va, n_insns)[:12000])
+
+          print("=== SKYLIGHT DEEP DISASM ===")
+          dump_fn(sl, "___WSSystemCanCompositeWithMetal_block_invoke", 0x1828dfd58, 160)
+          dump_fn(sl, "activate_compositor_metal", 0x182836b48, 40)
+          dump_fn(sl, "activate_compositor_sw", 0x182836bd8, 90)
+          dump_fn(sl, "_WSMetalCompositorEnabled", 0x182837110, 40)
+
+          # Check SkyLight dispatch_once blocks at 0x1e2249190 / 0x1e22491d0 (data pointers)
+          # Also list any abort / no metal / software compositor symbols
+          print("=== SKYLIGHT EXTRA SYMS ===")
+          for h in dump_sym_list(sl, r"WSSystemCanComposite|WSCompositor|MetalCompositor|activate_compositor|NoMetal|software_compositor|Unimplemented|WSDisplay.*Metal")[:80]:
+              print(" ", h)
+
+          # Find string references for "Metal", "compositor", "Unimplemented pixel format"
+          print("\n=== SKYLIGHT STRING HITS ===")
           sl_bytes = open(sl, "rb").read()
-          for s in (b"WSSystemCanCompositeWithMetal", b"WSCompositeDestinationCreateWithIOSurface", b"unsupported", b"compressed"):
-              idx = sl_bytes.find(s)
-              print(f"  {s.decode()}: {hex(idx) if idx >= 0 else None}")
+          for s in (b"Unimplemented pixel format", b"no Metal", b"No Metal", b"compositor_sw", b"activate_compositor", b"WindowServer requires", b"MTLCreateSystemDefaultDevice", b"software compositor", b"Software"):
+              pos = 0
+              hits = []
+              while len(hits) < 5:
+                  i = sl_bytes.find(s, pos)
+                  if i < 0:
+                      break
+                  end = sl_bytes.find(b"\x00", i, i + 120)
+                  if end < 0:
+                      end = i + 80
+                  hits.append((hex(i), sl_bytes[i:end].decode("latin1", "replace")))
+                  pos = i + 1
+              if hits:
+                  print(f"  {s.decode()}: {hits}")
 
-          print("\n=== QUARTZCORE MATCHING SYMS ===")
-          qc_hits = dump_sym_list(qc, r"framebuffer_pixel_format|compression|uncompressed|virtualized|can_composite|supports_compression")
-          for h in qc_hits[:60]:
+          # Check QuartzCore compression & pixel format functions
+          print("\n=== QUARTZCORE DEEP DISASM ===")
+          for label, va, n in [
+              ("_CADeviceUseCompression", 0x18e12b03c, 28),
+              ("_CADeviceUseFramebufferCompression", 0x18e12b26c, 40),
+              ("_CADeviceSupportsUniversalCompression", 0x18e12b564, 28),
+              ("_CADeviceSupportsLossyUniversalCompression", 0x18e12b62c, 28),
+              ("Display::vsync_off_supports_rgb_compression", 0x18df21568, 28),
+              ("AppleDisplay::vsync_off_supports_rgb_compression", 0x18defc538, 28),
+              ("___CADeviceGetVsyncOffSupportsRGBCompression_block_invoke", 0x18e12ae9c, 60),
+              ("IOMFBDisplay::framebuffer_pixel_format", 0x18e1e1048, 120),
+          ]:
+              dump_fn(qc, label, va, n)
+          # Also check WindowServer's own callers of _WSSystemCanCompositeWithMetal
+          print("\n=== SKYLIGHT CALLS TO WSSystemCanComposite / WSMetalCompositorEnabled / _WSCompositorActivateDefault ===")
+          r = subprocess.run(["xcrun", "objdump", "-d", sl], capture_output=True, text=True)
+          for ln in r.stdout.splitlines():
+              if ("182837110" in ln or "182837070" in ln or "1828dfd58" in ln or "182836bd8" in ln or "182836b48" in ln) and ("bl\t" in ln or "\tb\t" in ln):
+                  print(" ", ln)
+          print("\n=== QUARTZCORE EXTRA SYMS (CADeviceIs / DisplayScale / IOMFB) ===")
+          for h in dump_sym_list(qc, r"CADeviceIsVirtualized|CADeviceSupports.*Metal|IOMFBDisplay.*format|CADeviceUse.*Compression|force_disable_all_compression")[:50]:
               print(" ", h)
-          # Check VA 0x18e1e1134 (.03+0x5de1134)
-          print("\n=== QUARTZCORE DISASM AROUND 0x18e1e1134 (.03+0x5de1134) ===")
-          print(dis_at(qc, 0x18e1e1134 - 0x40, 40)[:4000])
           PY
           hdiutil detach mnt_sys || true
