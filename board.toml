@@ -94,9 +94,19 @@ kernel_args = [
   "disable-watchdogd=1",
   "dpd2329-wdt-max=0",
 ]
-# Keep 8-bit BGRA instead of 'RGhA' while vmm-present=1 (matches macOS 27.3 26C5035r QuartzCore).
+# Pure-CPU software display fixups for macOS 27.3 (26C5035r):
+# 1. QuartzCore IOMFBDisplay::framebuffer_pixel_format (.03+0x5de1134): keep 8-bit BGRA while vmm-present=1.
+# 2. SkyLight _WSCompositorActivateDefault (.01+0x24370a4): force activate_compositor_sw.
+# 3. SkyLight _WSMetalCompositorEnabled (.01+0x2437110): always return 0 (never invoke Metal check).
+# 4. QuartzCore compression switches (.03+0x5d2b03c/270/564/62c): always return 0 (uncompressed BGRA).
 text_fixups = [
   "dyld_shared_cache_arm64e.03,5de1134,08060037,1f2003d5",
+  "dyld_shared_cache_arm64e.01,24370a4,08010036,1f2003d5",
+  "dyld_shared_cache_arm64e.01,2437110,e84b34f008654fb9,00008052c0035fd6",
+  "dyld_shared_cache_arm64e.03,5d2b03c,28c62ff008f143f9,00008052c0035fd6",
+  "dyld_shared_cache_arm64e.03,5d2b270,fd7bbfa9fd030091,00008052ff0f5fd6",
+  "dyld_shared_cache_arm64e.03,5d2b564,28c62ff0081944f9,00008052c0035fd6",
+  "dyld_shared_cache_arm64e.03,5d2b62c,28c62ff0081143f9,00008052c0035fd6",
 ]
 
 [payload.adt]

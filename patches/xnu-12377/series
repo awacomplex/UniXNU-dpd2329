@@ -5,3 +5,4 @@ dpd2329-source-storage.patch
 dpd2329-owner-root-trust.patch
 dpd2329-pid1-crash-diag.patch
 dpd2329-lockdown-mode-public.patch
+dpd2329-ws-exc-bt.patch

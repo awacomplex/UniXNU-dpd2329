@@ -1,0 +1,87 @@
+From: dpd2329 bringup
+Subject: vivo Pad3 Pro: dump WindowServer exception regs, BT, and strings to pstore
+
+diff --git a/osfmk/kern/exception.c b/osfmk/kern/exception.c
+--- a/osfmk/kern/exception.c
++++ b/osfmk/kern/exception.c
+@@ -94,6 +94,15 @@
+ #include <string.h>
+ 
+ #include <pexpert/pexpert.h>
++#if __arm64__
++#include <arm/thread.h>
++#include <libkern/copyio.h>
++#include <vm/vm_protos.h>
++#ifdef MACH_BSD
++extern int proc_pid(struct proc *);
++#endif
++extern void dpd2329_pstore_puts(const char *s);
++#endif
+ 
+ #include <os/log.h>
+ #include <os/system_event_log.h>
+@@ -957,6 +957,64 @@
+ 		/* Note this may consume control flow if it decides the exception is unrecoverable. */
+ 		maybe_unrecoverable_exception_triage(exception, code);
+ 	}
++#if defined(MACH_BSD) && __arm64__
++	if (get_bsdtask_info(task) && strncmp(proc_best_name(get_bsdtask_info(task)), "WindowServer", 12) == 0) {
++		static volatile uint32_t dpd2329_ws_exc_n = 0;
++		uint32_t idx = __atomic_fetch_add(&dpd2329_ws_exc_n, 1u, __ATOMIC_RELAXED);
++		if (idx < 6u) {
++			char wbuf[224];
++			struct proc *wp = get_bsdtask_info(task);
++			snprintf(wbuf, sizeof(wbuf), "\nDPD2329-WS-EXC#%u: pid=%d exc=%d code=%#llx sub=%#llx\n",
++			    idx, proc_pid(wp), (int)exception,
++			    codeCnt > 0 ? (unsigned long long)code[0] : 0ULL,
++			    codeCnt > 1 ? (unsigned long long)code[1] : 0ULL);
++			dpd2329_pstore_puts(wbuf);
++			arm_saved_state_t *wss = find_user_regs(thread);
++			if (wss != NULL) {
++				uint64_t wpc = get_saved_state_pc(wss);
++				uint64_t wlr = get_saved_state_lr(wss);
++				uint64_t wfp = get_saved_state_fp(wss);
++				uint64_t wsp = get_saved_state_sp(wss);
++				snprintf(wbuf, sizeof(wbuf), "DPD2329-WS-REGS: pc=%#llx lr=%#llx fp=%#llx sp=%#llx far=%#llx esr=%#x\n",
++				    (unsigned long long)wpc, (unsigned long long)wlr,
++				    (unsigned long long)wfp, (unsigned long long)wsp,
++				    (unsigned long long)get_saved_state_far(wss), (unsigned)get_saved_state_esr(wss));
++				dpd2329_pstore_puts(wbuf);
++				if (thread == current_thread()) {
++					uint64_t cfp = wfp & 0x00007FFFFFFFFFFFULL;
++					for (unsigned fi = 0; fi < 14 && cfp >= 0x100000000ULL && !(cfp & 7ULL); ++fi) {
++						uint64_t fr[2] = {0, 0};
++						if (copyin((user_addr_t)cfp, fr, sizeof(fr)) != 0) break;
++						snprintf(wbuf, sizeof(wbuf), "DPD2329-WS-BT[%u]: %#llx\n",
++						    fi, (unsigned long long)(fr[1] & 0x00007FFFFFFFFFFFULL));
++						dpd2329_pstore_puts(wbuf);
++						uint64_t nfp = fr[0] & 0x00007FFFFFFFFFFFULL;
++						if (nfp <= cfp || nfp - cfp > 0x100000ULL) break;
++						cfp = nfp;
++					}
++					for (int rg = 0; rg < 29; ++rg) {
++						if (rg >= 4 && rg < 19) continue;
++						uint64_t addr = get_saved_state_reg(wss, rg) & 0x00007FFFFFFFFFFFULL;
++						if (addr < 0x100000000ULL) continue;
++						char sbuf[160];
++						size_t used = 0;
++						int err = copyinstr((user_addr_t)addr, sbuf, sizeof(sbuf), &used);
++						if ((err && err != 63) || used < 6) continue;
++						sbuf[sizeof(sbuf) - 1] = '\0';
++						int ok = 1;
++						for (size_t k = 0; sbuf[k] != '\0'; ++k) {
++							if ((unsigned char)sbuf[k] < 32 || (unsigned char)sbuf[k] >= 127) { ok = 0; break; }
++						}
++						if (ok) {
++							snprintf(wbuf, sizeof(wbuf), "DPD2329-WS-STR x%d: %s\n", rg, sbuf);
++							dpd2329_pstore_puts(wbuf);
++						}
++					}
++				}
++			}
++		}
++	}
++#endif
+ 	return exception_triage_thread(exception, code, codeCnt, thread);
+ }
+ 
