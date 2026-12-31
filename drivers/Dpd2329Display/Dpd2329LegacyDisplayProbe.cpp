@@ -363,6 +363,11 @@ void dpd2329_legacy_display_start(void) {
         return;
     }
 
+    extern "C" void dpd2329_software_aes_start(void);
+    extern "C" void dpd2329_ethernet_start(void);
+    dpd2329_software_aes_start();
+    dpd2329_ethernet_start();
+
     int mfg_st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
     int ioav_st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");
     {
