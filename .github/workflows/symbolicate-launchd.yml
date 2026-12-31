@@ -1,0 +1,118 @@
+name: Symbolicate macOS 27.3 launchd crash BT
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  sym:
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps:
+      - name: Checkout UniXNU main framework
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: main
+          path: unixnu
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install ipsw
+        run: brew install --formula blacktop/tap/ipsw
+
+      - name: Fetch and decrypt OS + SystemOS DMGs
+        run: |
+          set -euo pipefail
+          URL="https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          mkdir -p work
+          python3 - "$URL" <<'PY'
+          import os, plistlib, sys, zipfile
+          sys.path.insert(0, os.path.abspath("unixnu/scripts"))
+          from unixnu.ipsw import RangeFile, CHUNK
+          url = sys.argv[1]
+          stream = RangeFile(url)
+          zf = zipfile.ZipFile(stream)
+          bm = plistlib.loads(zf.read("BuildManifest.plist"))
+          ident = next(i for i in bm["BuildIdentities"] if i["Info"]["DeviceClass"] == "k114cap" and i["Info"]["RestoreBehavior"] == "Erase")
+          for comp, outname in [("OS", "os.dmg.aea"), ("Cryptex1,SystemOS", "sysos.dmg.aea")]:
+              member = ident["Manifest"][comp]["Info"]["Path"]
+              info = zf.getinfo(member)
+              print(f"Fetching {comp} -> {member} ({info.file_size / (1<<30):.2f} GiB)", flush=True)
+              with zf.open(member) as src, open(f"work/{outname}", "wb") as dst:
+                  with stream.prefetch(stream.tell(), info.compress_size, 32):
+                      while b := src.read(CHUNK):
+                          dst.write(b)
+          PY
+          for pair in "os.dmg.aea:os.dmg" "sysos.dmg.aea:sysos.dmg"; do
+            in="${pair%%:*}"; out="${pair##*:}"
+            KEY=$(ipsw fw aea --key "work/$in" | grep '^base64:' | head -n 1)
+            /usr/bin/aea decrypt -i "work/$in" -o "work/$out" -key-value "$KEY"
+            rm -f "work/$in"
+          done
+          ls -lh work/
+
+      - name: Symbolicate BT[0..11] via dyld_shared_cache + launchd
+        run: |
+          set -euo pipefail
+          mkdir -p mnt_os mnt_sys
+          hdiutil attach -readonly -nobrowse -mountpoint mnt_os work/os.dmg
+          hdiutil attach -readonly -nobrowse -mountpoint mnt_sys work/sysos.dmg
+          DSC="mnt_sys/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"
+          if [ ! -f "$DSC" ]; then
+            DSC=$(find mnt_sys mnt_os -name "dyld_shared_cache_arm64e" 2>/dev/null | head -n 1)
+          fi
+          echo "=== DSC: $DSC ==="
+          # Find __pthread_kill address in DSC to compute exact ASLR slide!
+          PKILL=$(ipsw dyld symaddr "$DSC" ___pthread_kill 2>/dev/null | grep -oE '0x[0-9a-f]+' | head -n 1 || true)
+          echo "___pthread_kill = $PKILL"
+          if [ -z "$PKILL" ]; then
+            ipsw dyld symaddr "$DSC" __pthread_kill | head -n 20 || true
+            PKILL=$(ipsw dyld symaddr "$DSC" __pthread_kill 2>/dev/null | grep -oE '0x[0-9a-f]+' | head -n 1 || true)
+          fi
+          echo "resolved pkill = $PKILL"
+          python3 - "$DSC" "$PKILL" <<'PY'
+          import subprocess, sys
+          dsc, pkill_s = sys.argv[1], sys.argv[2]
+          pkill = int(pkill_s, 16)
+          run_pc = 0x192905650
+          slide = run_pc - pkill
+          print(f"SLIDE = {hex(slide)} (run_pc={hex(run_pc)} unslid_pkill={hex(pkill)})")
+          frames = [
+              ("pc",     0x192905650),
+              ("lr",     0x192941960),
+              ("BT[0]",  0x1929d54ac),
+              ("BT[1]",  0x1929d55c8),
+              ("BT[2]",  0x1942a6f28),
+              ("BT[3]",  0x1942a5348),
+              ("BT[4]",  0x1979635a0),
+              ("BT[5]",  0x19794c624),
+              ("BT[6]",  0x1942a52dc),
+              ("BT[9]",  0x1979635a0),
+              ("BT[10]", 0x19794e1b4),
+              ("BT[11]", 0x1979612a8),
+          ]
+          for label, raddr in frames:
+              uaddr = raddr - slide
+              print(f"\n--- {label}: run={hex(raddr)} unslid={hex(uaddr)} ---")
+              r = subprocess.run(["ipsw", "dyld", "a2s", dsc, hex(uaddr)], capture_output=True, text=True)
+              print((r.stdout or r.stderr).strip())
+          # Disassemble BT[2] and BT[3] and BT[6]
+          for label, raddr in [("BT[2]", 0x1942a6f28), ("BT[3]", 0x1942a5348), ("BT[6]", 0x1942a52dc)]:
+              uaddr = raddr - slide
+              print(f"\n=== DISASM {label} ({hex(uaddr)}) ===")
+              r = subprocess.run(["ipsw", "dyld", "disass", dsc, "--vaddr", hex(uaddr - 0x40), "--count", "45"], capture_output=True, text=True)
+              print((r.stdout or r.stderr)[:4000])
+          PY
+          echo "=== launchd page-offset matches (0x260 / 0x119fc) ==="
+          ls -la mnt_os/sbin/launchd
+          # Find launchd __text start and check offsets matching 0x260 and 0x119fc
+          hdiutil detach mnt_sys || true
+          hdiutil detach mnt_os || true
