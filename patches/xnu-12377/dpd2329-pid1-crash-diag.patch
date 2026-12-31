@@ -104,7 +104,7 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  		} else {
  			prefix_str = "initproc failed to start";
  		}
-@@ -2413,6 +2413,20 @@
+@@ -2413,3 +2413,17 @@
  	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
  	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
  	    pid, exitval, 0, 0, 0);
