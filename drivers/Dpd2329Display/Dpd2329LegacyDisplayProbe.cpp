@@ -64,6 +64,8 @@ bool sheng_display_standby_mmio_ready(void) { return false; }
 bool sheng_display_standby_wait_awake(void) { return true; }
 uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 volatile uint32_t native_ufs_dpu_state = 0;
+int native_gpu_trace_enabled(void) { return 0; }
+void native_gpu_trace_record(uint32_t, uint32_t, const uint64_t *, uint32_t) {}
 
 // Observed display state globals.
 volatile uint32_t native_legacy_stage = 0;
