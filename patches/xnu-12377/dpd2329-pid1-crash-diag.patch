@@ -104,3 +104,21 @@ diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
  		} else {
  			prefix_str = "initproc failed to start";
  		}
+@@ -2413,6 +2413,20 @@
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+ 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
+ 	    pid, exitval, 0, 0, 0);
++	if (p == current_proc() && strncmp(p->p_comm, "WindowServer", 12) == 0) {
++		static int dpd2329_ws_dumped = 0;
++		if (dpd2329_ws_dumped < 2) {
++			dpd2329_ws_dumped++;
++			extern void dpd2329_pstore_puts(const char *s);
++			extern void dpd2329_dump_user_crash(void);
++			os_reason_t wr = p->p_exit_reason;
++			char whdr[160];
++			snprintf(whdr, sizeof(whdr), "\nDPD2329-WS-EXIT: pid=%d status=%#x reason=%u:%llu\n",
++			    pid, exitval, wr ? wr->osr_namespace : 0u, wr ? (unsigned long long)wr->osr_code : 0ULL);
++			dpd2329_pstore_puts(whdr);
++			dpd2329_dump_user_crash();
++		}
++	}
