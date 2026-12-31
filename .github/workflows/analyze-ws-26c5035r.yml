@@ -103,19 +103,26 @@ jobs:
 
           sl = "out/SkyLight"
           qc = "out/QuartzCore"
-          print("=== QUARTZCORE EXACT BT DISASM (slide=0x54b4000) ===")
-          for label, va, n in [
-              ("BT[2]_prepare_layers_roi_assert", 0x18df6dc00, 120),
-              ("BT[3]_caller", 0x18e0f7400, 60),
-              ("BT[13]_caller", 0x18df3cdd0, 50),
-          ]:
-              fn, foff = va_to_file(va)
-              print(f"\n--- {label} @ {hex(va)} -> {fn}+{hex(foff) if foff is not None else '?'} ---")
-              if fn and foff is not None:
-                  full = os.path.join(os.path.dirname(dsc), fn)
-                  with open(full, "rb") as f:
-                      f.seek(foff)
-                      print(f"  RAW[0..32]: {f.read(32).hex()}")
-              print(dis_at(qc, va, n)[:12000])
+          print("=== prepare_layers_roi LINE 7151 ASSERT ===")
+          fn, foff = va_to_file(0x18e269bcc)
+          print(f"STR_BASE @ {hex(0x18e269bcc)} -> {fn}+{hex(foff) if foff is not None else '?'}")
+          if fn and foff is not None:
+              full = os.path.join(os.path.dirname(dsc), fn)
+              with open(full, "rb") as f:
+                  f.seek(foff)
+                  data = f.read(0x200)
+              for off in (0x0, 0xca5 - 0xbcc, 0xcb8 - 0xbcc):
+                  end = data.find(b"\x00", off)
+                  print(f"  str+{hex(off)}: {data[off:end].decode('latin1','replace')!r}")
+          r = subprocess.run(["xcrun", "objdump", "-d", "--start-address=0x18df6cd44", "--stop-address=0x18df6dd98", qc], capture_output=True, text=True)
+          dlines = r.stdout.splitlines()
+          print("=== BRANCHES TO 0x18df6dd94 ===")
+          for i, ln in enumerate(dlines):
+              if "18df6dd94" in ln:
+                  print(f"--- HIT line {i} ---")
+                  for k in range(max(0, i-25), min(len(dlines), i+10)):
+                      print(" ", dlines[k])
+          print("=== BT[3] 0x18e0f7474 CONTEXT ===")
+          print(dis_at(qc, 0x18e0f7440, 30)[:4000])
           PY
           hdiutil detach mnt_sys || true
