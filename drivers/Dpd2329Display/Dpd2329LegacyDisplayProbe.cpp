@@ -363,6 +363,15 @@ void dpd2329_legacy_display_start(void) {
         return;
     }
 
+    int mfg_st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOMobileGraphicsFamily");
+    int ioav_st = OSKextLoadKextWithIdentifier("com.apple.iokit.IOAVFamily");
+    {
+        char msg[128];
+        snprintf(msg, sizeof(msg), "DPD2329-FB: kext load mfg=0x%x ioav=0x%x\n",
+                 (unsigned)mfg_st, (unsigned)ioav_st);
+        fb_log(msg);
+    }
+
     native_legacy_stage = 1;
     void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
     if (!handle) {
