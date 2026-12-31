@@ -1,0 +1,108 @@
+From: dpd2329 bringup
+Subject: vivo Pad3 Pro: dump PID 1 (launchd) user registers, backtrace, and x0..x3 strings on exit
+
+When initproc (pid 1, launchd) exits, dump its arm64e user PC/LR/FP/SP/CPSR,
+x0..x7, up to 10 frame-pointer backtrace entries, and any printable ASCII
+strings pointed to by x0..x3 straight to ramoops pstore (lock-free).
+
+diff --git a/osfmk/arm64/sleh.c b/osfmk/arm64/sleh.c
+--- a/osfmk/arm64/sleh.c
++++ b/osfmk/arm64/sleh.c
+@@ -827,6 +827,83 @@ bt_try_guard_h4_prestop_pac_fail(arm_saved_state_t *state)
+ }
+ #endif /* __has_feature(ptrauth_calls) */
+ 
++extern void dpd2329_pstore_puts(const char *s);
++void dpd2329_dump_user_crash(void);
++void
++dpd2329_dump_user_crash(void)
++{
++	char line[256];
++	thread_t th = current_thread();
++	arm_saved_state_t *state = th ? get_user_regs(th) : NULL;
++	if (state == NULL || !is_saved_state64(state)) {
++		dpd2329_pstore_puts("DPD2329-PID1: no user saved state64\n");
++		return;
++	}
++	arm_saved_state64_t *ss = saved_state64(state);
++	uint64_t pc = get_saved_state_pc(state);
++	uint64_t lr = get_saved_state_lr(state);
++	uint64_t sp = get_saved_state_sp(state);
++	uint64_t fp = ss->fp;
++	uint64_t cpsr = get_saved_state_cpsr(state);
++	snprintf(line, sizeof(line),
++	    "DPD2329-PID1: pc=%#llx lr=%#llx fp=%#llx sp=%#llx cpsr=%#llx\n",
++	    (unsigned long long)pc, (unsigned long long)lr,
++	    (unsigned long long)fp, (unsigned long long)sp,
++	    (unsigned long long)cpsr);
++	dpd2329_pstore_puts(line);
++	snprintf(line, sizeof(line),
++	    "DPD2329-PID1: x0=%#llx x1=%#llx x2=%#llx x3=%#llx\n",
++	    (unsigned long long)ss->x[0], (unsigned long long)ss->x[1],
++	    (unsigned long long)ss->x[2], (unsigned long long)ss->x[3]);
++	dpd2329_pstore_puts(line);
++	snprintf(line, sizeof(line),
++	    "DPD2329-PID1: x4=%#llx x5=%#llx x6=%#llx x7=%#llx\n",
++	    (unsigned long long)ss->x[4], (unsigned long long)ss->x[5],
++	    (unsigned long long)ss->x[6], (unsigned long long)ss->x[7]);
++	dpd2329_pstore_puts(line);
++	for (unsigned r = 0; r < 4; ++r) {
++		uint64_t ptr = ss->x[r] & 0x00007FFFFFFFFFFFULL;
++		if (ptr < 0x100000000ULL) {
++			continue;
++		}
++		char sbuf[96];
++		bzero(sbuf, sizeof(sbuf));
++		if (copyin((user_addr_t)ptr, sbuf, sizeof(sbuf) - 1) == 0) {
++			unsigned ok = 0;
++			for (unsigned j = 0; j < sizeof(sbuf) - 1 && sbuf[j] != '\0'; ++j) {
++				if ((unsigned char)sbuf[j] >= 0x20 && (unsigned char)sbuf[j] < 0x7f) {
++					ok++;
++				} else {
++					sbuf[j] = '.';
++				}
++			}
++			if (ok >= 4) {
++				sbuf[sizeof(sbuf) - 1] = '\0';
++				snprintf(line, sizeof(line), "DPD2329-PID1-STR x%u: %s\n", r, sbuf);
++				dpd2329_pstore_puts(line);
++			}
++		}
++	}
++	uint64_t cur_fp = fp & 0x00007FFFFFFFFFFFULL;
++	for (unsigned i = 0; i < 12; ++i) {
++		if (cur_fp < 0x100000000ULL || (cur_fp & 0x7ULL) != 0) {
++			break;
++		}
++		uint64_t frame[2] = {0, 0};
++		if (copyin((user_addr_t)cur_fp, frame, sizeof(frame)) != 0) {
++			break;
++		}
++		snprintf(line, sizeof(line), "DPD2329-PID1-BT[%u]: fp=%#llx ret=%#llx\n",
++		    i, (unsigned long long)cur_fp, (unsigned long long)frame[1]);
++		dpd2329_pstore_puts(line);
++		uint64_t next_fp = frame[0] & 0x00007FFFFFFFFFFFULL;
++		if (next_fp <= cur_fp || next_fp - cur_fp > 0x100000ULL) {
++			break;
++		}
++		cur_fp = next_fp;
++	}
++}
++
+ static inline bool
+ is_platform_error(uint64_t esr)
+ {
+diff --git a/bsd/kern/kern_exit.c b/bsd/kern/kern_exit.c
+--- a/bsd/kern/kern_exit.c
++++ b/bsd/kern/kern_exit.c
+@@ -2413,6 +2413,10 @@
+ 			}
+ 		}
+ 	}
++	if (pid == 1) {
++		extern void dpd2329_dump_user_crash(void);
++		dpd2329_dump_user_crash();
++	}
+ 	KERNEL_DEBUG_CONSTANT_IST(KDEBUG_COMMON,
+ 	    BSDDBG_CODE(DBG_BSD_PROC, BSD_PROC_EXIT) | DBG_FUNC_START,
+ 	    pid, exitval, 0, 0, 0);
