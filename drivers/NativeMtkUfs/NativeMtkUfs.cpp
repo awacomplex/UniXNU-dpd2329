@@ -58,14 +58,21 @@ const char *volatile dpd2329_ufs_last_win = "-";
 }
 
 extern "C" void dpd2329_ufs_heartbeat(uint32_t ticks, unsigned long fb_va, unsigned long fb_bytes) {
-  ufslog("DPD2329-HB: t=%us fb=0x%lx/%lu r=%u w=%u req=%u bytes=%lluMiB errs=%u last=%s:%llu+%u\n",
-         ticks / 2U, fb_va, fb_bytes,
-         dpd2329_ufs_reads, dpd2329_ufs_writes, dpd2329_ufs_block_requests,
-         static_cast<unsigned long long>(dpd2329_ufs_bytes >> 20),
-         dpd2329_ufs_errors,
-         dpd2329_ufs_last_win ? dpd2329_ufs_last_win : "-",
-         static_cast<unsigned long long>(dpd2329_ufs_last_lba),
-         dpd2329_ufs_last_blocks);
+  char msg[192];
+  snprintf(msg, sizeof(msg),
+           "DPD2329-HB: t=%us fb=0x%lx/%lu r=%u w=%u req=%u bytes=%lluMiB errs=%u last=%s:%llu+%u\n",
+           ticks / 2U, fb_va, fb_bytes,
+           dpd2329_ufs_reads, dpd2329_ufs_writes, dpd2329_ufs_block_requests,
+           static_cast<unsigned long long>(dpd2329_ufs_bytes >> 20),
+           dpd2329_ufs_errors,
+           dpd2329_ufs_last_win ? dpd2329_ufs_last_win : "-",
+           static_cast<unsigned long long>(dpd2329_ufs_last_lba),
+           dpd2329_ufs_last_blocks);
+  if (&dpd2329_pstore_puts) {
+    dpd2329_pstore_puts(msg);
+  } else {
+    printf("%s", msg);
+  }
 }
 
 namespace {
@@ -1095,7 +1102,17 @@ struct MtkUfsHost {
       return false;
     }
     const uint32_t bytes = static_cast<uint32_t>(bytes64);
-    memmove(dataPtr, in, bytes);
+    if (in != dataPtr) {
+      memmove(dataPtr, in, bytes);
+    }
+
+    const uint32_t wseq = dpd2329_ufs_writes + 1;
+    if (wseq <= 16 && &dpd2329_pstore_puts) {
+      char wb[96];
+      snprintf(wb, sizeof(wb), "DPD2329-W#%u IN lba=%llu+%u\n",
+               wseq, static_cast<unsigned long long>(lba), blocks);
+      dpd2329_pstore_puts(wb);
+    }
 
     const unsigned tag = 0;
     uint8_t *ucd = ucdAt(tag);
@@ -1115,17 +1132,33 @@ struct MtkUfsHost {
     cdb[8] = static_cast<uint8_t>(blocks);
 
     uint32_t ocs = kOcsInvalid;
-    if (!runUtp(tag, utpCmdType(false), kUtpHostToDevice, bytes, 5000, &ocs) || ocs != 0) {
+    const bool utpOk = runUtp(tag, utpCmdType(false), kUtpHostToDevice, bytes, 5000, &ocs);
+    if (!utpOk || ocs != 0) {
+      if (&dpd2329_pstore_puts) {
+        char eb[96];
+        snprintf(eb, sizeof(eb), "DPD2329-W#%u UTP_FAIL ok=%d ocs=0x%x\n",
+                 wseq, utpOk ? 1 : 0, ocs);
+        dpd2329_pstore_puts(eb);
+      }
       return false;
     }
     const uint8_t *rsp = ucd + kUpiuResponseOffset;
     if (rsp[0] != 0x21 || rsp[2] != kUserLun || rsp[3] != tag || rsp[6] != 0 || rsp[7] != 0) {
       dpd2329_ufs_errors = dpd2329_ufs_errors + 1;
-      ufslog("DPD2329-UFS: WRITE(10) lba=%llu blocks=%u rsp=%02x scsi=%02x\n",
-             static_cast<unsigned long long>(lba), blocks, rsp[6], rsp[7]);
+      if (&dpd2329_pstore_puts) {
+        char eb[128];
+        snprintf(eb, sizeof(eb), "DPD2329-W#%u RSP_ERR lba=%llu+%u rsp=%02x scsi=%02x\n",
+                 wseq, static_cast<unsigned long long>(lba), blocks, rsp[6], rsp[7]);
+        dpd2329_pstore_puts(eb);
+      }
       return false;
     }
     dpd2329_ufs_writes = dpd2329_ufs_writes + 1;
+    if (wseq <= 16 && &dpd2329_pstore_puts) {
+      char wb[96];
+      snprintf(wb, sizeof(wb), "DPD2329-W#%u OK\n", wseq);
+      dpd2329_pstore_puts(wb);
+    }
     return true;
   }
 
