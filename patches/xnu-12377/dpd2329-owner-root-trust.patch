@@ -107,14 +107,12 @@ index 9969eb6f..d2329202 100644
  static int
  load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
  {
-@@ -9117,5 +9181,10 @@ load_init_program(proc_t p)
+@@ -9117,3 +9181,8 @@ load_init_program(proc_t p)
  	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
  	user_addr_t init_envp = USER_ADDR_NULL;
- #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
- 	boot_progress_stage("SystemOS mount enter");
-+#else
-+	{
-+		int dpd_ce = dpd2329_mount_systemos(p, (user_addr_t)scratch_addr);
-+		if (dpd_ce) printf("DPD2329-CRYPTEX: continue without union (err=%d)\n", dpd_ce);
++#if !defined(XNU_OWNER_CACHE_MOUNT) || !XNU_OWNER_CACHE_MOUNT
++	if (dpd2329_mount_systemos(p, (user_addr_t)scratch_addr)) {
++		printf("DPD2329-CRYPTEX: continuing without SystemOS union\n");
 +	}
- #endif
++#endif
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
