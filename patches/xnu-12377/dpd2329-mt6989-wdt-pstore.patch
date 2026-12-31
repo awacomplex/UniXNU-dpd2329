@@ -12,7 +12,7 @@ diff --git a/osfmk/console/serial_console.c b/osfmk/console/serial_console.c
 index 8d2f41c..f12a8b1 100644
 --- a/osfmk/console/serial_console.c
 +++ b/osfmk/console/serial_console.c
-@@ -141,6 +141,63 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
+@@ -141,6 +141,154 @@ SECURITY_READ_ONLY_LATE(uint32_t) cons_ops_index = VC_CONS_OPS;
  extern bool console_mirror;
  bool console_mirror = false;
  
@@ -28,17 +28,56 @@ index 8d2f41c..f12a8b1 100644
 +};
 +
 +static struct dpd2329_pstore_buf *dpd2329_pstore = NULL;
++static volatile int dpd2329_pstore_lock = 0;
++static int dpd2329_pstore_quiet = 0;
++static char dpd2329_pstore_line[256];
++static uint32_t dpd2329_pstore_line_len = 0;
 +
-+void dpd2329_pstore_attach(void *va);
-+void
-+dpd2329_pstore_attach(void *va)
++static inline int
++dpd2329_pstore_try_lock(void)
 +{
-+	dpd2329_pstore = (struct dpd2329_pstore_buf *)va;
++	for (int i = 0; i < 50000; i++) {
++		if (__sync_lock_test_and_set(&dpd2329_pstore_lock, 1) == 0) {
++			return 1;
++		}
++	}
++	return 0;
 +}
 +
-+void dpd2329_pstore_putc(char c);
++static inline void
++dpd2329_pstore_unlock(int held)
++{
++	if (held) {
++		__sync_lock_release(&dpd2329_pstore_lock);
++	}
++}
++
++void dpd2329_pstore_set_quiet(int quiet);
 +void
-+dpd2329_pstore_putc(char c)
++dpd2329_pstore_set_quiet(int quiet)
++{
++	dpd2329_pstore_quiet = quiet;
++}
++
++static int
++dpd2329_str_has(const char *hay, const char *ndl)
++{
++	for (; *hay != '\0'; hay++) {
++		const char *a = hay;
++		const char *b = ndl;
++		while (*a != '\0' && *b != '\0' && *a == *b) {
++			a++;
++			b++;
++		}
++		if (*b == '\0') {
++			return 1;
++		}
++	}
++	return 0;
++}
++
++static void
++dpd2329_pstore_putc_unlocked(char c)
 +{
 +	struct dpd2329_pstore_buf *buf = dpd2329_pstore;
 +	if (buf == NULL) {
@@ -58,19 +97,71 @@ index 8d2f41c..f12a8b1 100644
 +	if ((uint32_t)buf->size < cap) {
 +		buf->size = buf->size + 1;
 +	}
++}
++
++void dpd2329_pstore_attach(void *va);
++void
++dpd2329_pstore_attach(void *va)
++{
++	dpd2329_pstore = (struct dpd2329_pstore_buf *)va;
++}
++
++void dpd2329_pstore_putc(char c);
++void
++dpd2329_pstore_putc(char c)
++{
++	if (dpd2329_pstore == NULL) {
++		return;
++	}
++	int held = dpd2329_pstore_try_lock();
++	if (dpd2329_pstore_quiet) {
++		if (dpd2329_pstore_line_len < sizeof(dpd2329_pstore_line) - 1) {
++			dpd2329_pstore_line[dpd2329_pstore_line_len++] = c;
++		}
++		if (c == '\n' || dpd2329_pstore_line_len == sizeof(dpd2329_pstore_line) - 1) {
++			dpd2329_pstore_line[dpd2329_pstore_line_len] = '\0';
++			if (dpd2329_str_has(dpd2329_pstore_line, "DPD2329-") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "dpd2329-") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "panic") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "Panic") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "CRASH") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "BT[") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "initproc") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "WindowServer") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "loginwindow") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "IOMFB") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "IOSurface") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "NativeLegacy") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "exec: pid") ||
++			    dpd2329_str_has(dpd2329_pstore_line, "exit: pid")) {
++				for (uint32_t i = 0; i < dpd2329_pstore_line_len; i++) {
++					dpd2329_pstore_putc_unlocked(dpd2329_pstore_line[i]);
++				}
++				__asm__ volatile ("dsb sy" ::: "memory");
++			}
++			dpd2329_pstore_line_len = 0;
++		}
++		dpd2329_pstore_unlock(held);
++		return;
++	}
++	dpd2329_pstore_putc_unlocked(c);
 +	__asm__ volatile ("dsb sy" ::: "memory");
++	dpd2329_pstore_unlock(held);
 +}
 +
 +void dpd2329_pstore_puts(const char *s);
 +void
 +dpd2329_pstore_puts(const char *s)
 +{
-+	if (s == NULL) {
++	if (s == NULL || dpd2329_pstore == NULL) {
 +		return;
 +	}
++	int held = dpd2329_pstore_try_lock();
 +	while (*s != '\0') {
-+		dpd2329_pstore_putc(*s++);
++		dpd2329_pstore_putc_unlocked(*s++);
 +	}
++	__asm__ volatile ("dsb sy" ::: "memory");
++	dpd2329_pstore_unlock(held);
 +}
 +
  LCK_GRP_DECLARE(console_lck_grp, "console");
@@ -128,7 +219,7 @@ diff --git a/osfmk/kern/startup.c b/osfmk/kern/startup.c
 index 045bee8..f5c8e12 100644
 --- a/osfmk/kern/startup.c
 +++ b/osfmk/kern/startup.c
-@@ -221,4 +221,98 @@ TUNABLE(int, serverperfmode, "serverperfmode", 0);
+@@ -221,4 +221,108 @@ TUNABLE(int, serverperfmode, "serverperfmode", 0);
  
 +#if defined(__arm64__)
 +#include <machine/machine_routines.h>
@@ -137,6 +228,7 @@ index 045bee8..f5c8e12 100644
 +#define DPD2329_PSTORE_SIZE 0x00010000ULL
 +
 +extern void dpd2329_pstore_attach(void *va);
++extern void dpd2329_pstore_set_quiet(int quiet);
 +extern void dpd2329_pstore_putc(char c);
 +extern void dpd2329_pstore_puts(const char *s);
 +
@@ -187,6 +279,10 @@ index 045bee8..f5c8e12 100644
 +		if (&dpd2329_ufs_heartbeat) {
 +			dpd2329_ufs_heartbeat(dpd2329_wdt_ticks, (unsigned long)dpd2329_fb_va, (unsigned long)dpd2329_fb_bytes);
 +		}
++		extern void dpd2329_fb_report_stats(void) __attribute__((weak_import));
++		if (&dpd2329_fb_report_stats) {
++			dpd2329_fb_report_stats();
++		}
 +	}
 +	if (dpd2329_wdt_max_ticks != 0 && dpd2329_wdt_ticks > dpd2329_wdt_max_ticks) {
 +		dpd2329_pstore_puts("\nDPD2329-XNU: wdt-max reached, letting RGU reset\n");
@@ -209,6 +305,11 @@ index 045bee8..f5c8e12 100644
 +	}
 +	dpd2329_health_inited = 1;
 +	PE_parse_boot_argn("dpd2329-wdt-max", &dpd2329_wdt_max_ticks, sizeof(dpd2329_wdt_max_ticks));
++	{
++		int quiet = 0;
++		PE_parse_boot_argn("dpd2329-quiet-pstore", &quiet, sizeof(quiet));
++		dpd2329_pstore_set_quiet(quiet);
++	}
 +	vm_offset_t pstore_va = ml_io_map((vm_offset_t)DPD2329_PSTORE_PHYS, (vm_size_t)DPD2329_PSTORE_SIZE);
 +	if (pstore_va != 0) {
 +		dpd2329_pstore_attach((void *)pstore_va);

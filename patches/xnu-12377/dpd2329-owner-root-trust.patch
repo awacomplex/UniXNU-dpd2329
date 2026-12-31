@@ -40,7 +40,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 9969eb6f..d2329303 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8187,6 +8187,373 @@ done:
+@@ -8187,6 +8187,380 @@ done:
  }
  #endif
  
@@ -407,6 +407,13 @@ index 9969eb6f..d2329303 100644
 +			vnode_put(lvp);
 +		} else {
 +			printf("DPD2329-PREV-LAUNCHD-LOG none (err=%d)\n", lerr);
++		}
++	}
++	/* Optional GOP linear framebuffer display (gated by offline-legacy-register=1). */
++	{
++		extern void dpd2329_legacy_display_start(void) __attribute__((weak_import));
++		if (&dpd2329_legacy_display_start) {
++			dpd2329_legacy_display_start();
 +		}
 +	}
 +}

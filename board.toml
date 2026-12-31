@@ -49,6 +49,7 @@ archives = [
   "component:AppleKeyStoreState",
   "device:scripts/build-dpd2329-board-hooks.py",
   "device:scripts/build-dpd2329-ufs.py",
+  "device:scripts/build-dpd2329-gop-display.py",
 ]
 
 [firmware]

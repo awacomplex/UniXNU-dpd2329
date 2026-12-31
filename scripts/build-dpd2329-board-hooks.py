@@ -14,7 +14,6 @@ int (*arm64_platform_idle_enter_hook)(void *cpu_id, int no_local_timer, int (*po
 void (*arm64_platform_idle_resume_hook)(void *cpu_id) = 0;
 
 /* Optional board state globals referenced by ArmCpu / macOS 27.3 patches. */
-volatile uint32_t native_legacy_panel_off = 0;
 volatile uint32_t native_external_display_active = 0;
 volatile uint32_t sheng_system_sleeping = 0;
 volatile int native_gpu_addon_stage = 0;
