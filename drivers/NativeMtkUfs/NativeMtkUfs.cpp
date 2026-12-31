@@ -31,6 +31,7 @@
 #include <libkern/c++/OSString.h>
 #include <libkern/c++/OSSymbol.h>
 #include <libkern/libkern.h>
+#include <pexpert/pexpert.h>
 
 extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
 
@@ -190,6 +191,29 @@ constexpr uint16_t kVsUniProPowerDownControl = 0xD0A8;
 constexpr uint16_t kPaLocalTxLccEnable = 0x155E;
 constexpr uint16_t kVsSavePowerControl = 0xD0A6;
 constexpr uint16_t kVsDebugClockEnable = 0xD0A1;
+constexpr uint16_t kPaActiveTxDataLanes = 0x1560;
+constexpr uint16_t kPaConnectedTxDataLanes = 0x1561;
+constexpr uint16_t kPaTxGear = 0x1568;
+constexpr uint16_t kPaTxTermination = 0x1569;
+constexpr uint16_t kPaHsSeries = 0x156A;
+constexpr uint16_t kPaPowerMode = 0x1571;
+constexpr uint16_t kPaActiveRxDataLanes = 0x1580;
+constexpr uint16_t kPaConnectedRxDataLanes = 0x1581;
+constexpr uint16_t kPaRxGear = 0x1583;
+constexpr uint16_t kPaRxTermination = 0x1584;
+constexpr uint16_t kPaMaxRxHsGear = 0x1587;
+constexpr uint16_t kPaPowerModeUserData0 = 0x15B0;
+constexpr uint16_t kPaTxHsAdaptType = 0x15D4;
+constexpr uint16_t kDmeLocalFc0ProtectionTimeout = 0xD041;
+constexpr uint16_t kDmeLocalTc0ReplayTimeout = 0xD042;
+constexpr uint16_t kDmeLocalAfc0ReqTimeout = 0xD043;
+constexpr uint32_t kDlFc0ProtectionTimeout = 8191;
+constexpr uint32_t kDlTc0ReplayTimeout = 65535;
+constexpr uint32_t kDlAfc0ReqTimeout = 32767;
+constexpr uint32_t kFastMode = 1;
+constexpr uint32_t kHcsUpmcrsShift = 8;
+constexpr uint32_t kHcsUpmcrsMask = 0x7;
+constexpr uint32_t kPwrOk = 0x0;
 
 // Host memory layout.
 constexpr unsigned kTrdOffset = 0;
@@ -1189,6 +1213,76 @@ struct MtkUfsHost {
     return windows[0].valid;
   }
 
+  bool gearUpHighSpeed() {
+    uint32_t reqGear = 3;
+    PE_parse_boot_argn("dpd2329-hs", &reqGear, sizeof(reqGear));
+    if (reqGear == 0) {
+      ufslog("DPD2329-UFS: HS disabled by dpd2329-hs=0 (staying at PWM)\n");
+      return true;
+    }
+    uint32_t maxRx = 0, connTx = 1, connRx = 1, curMode = 0;
+    (void)dmeGet(kPaMaxRxHsGear, 0, &maxRx);
+    (void)dmeGet(kPaConnectedTxDataLanes, 0, &connTx);
+    (void)dmeGet(kPaConnectedRxDataLanes, 0, &connRx);
+    (void)dmeGet(kPaPowerMode, 0, &curMode);
+    uint32_t lanes = (connTx < connRx) ? connTx : connRx;
+    if (lanes == 0) lanes = 1;
+    if (lanes > 2) lanes = 2;
+    uint32_t topGear = reqGear;
+    if (maxRx > 0 && topGear > maxRx) topGear = maxRx;
+    if (topGear > 3) topGear = 3;
+    ufslog("DPD2329-UFS: HS probe cur=0x%x maxRx=%u conn=%u/%u lanes=%u req=%u top=%u\n",
+           curMode, maxRx, connTx, connRx, lanes, reqGear, topGear);
+
+    for (uint32_t gear = topGear; gear >= 1; --gear) {
+      for (uint32_t series = 2; series >= 1; --series) {
+        (void)dmeSet(kPaRxGear, 0, gear);
+        (void)dmeSet(kPaActiveRxDataLanes, 0, lanes);
+        (void)dmeSet(kPaRxTermination, 0, 1);
+        (void)dmeSet(kPaTxGear, 0, gear);
+        (void)dmeSet(kPaActiveTxDataLanes, 0, lanes);
+        (void)dmeSet(kPaTxTermination, 0, 1);
+        (void)dmeSet(kPaHsSeries, 0, series);
+        (void)dmeSet(kPaTxHsAdaptType, 0, 3);  // PA_NO_ADAPT
+        (void)dmeSet(kPaPowerModeUserData0 + 0, 0, kDlFc0ProtectionTimeout);
+        (void)dmeSet(kPaPowerModeUserData0 + 1, 0, kDlTc0ReplayTimeout);
+        (void)dmeSet(kPaPowerModeUserData0 + 2, 0, kDlAfc0ReqTimeout);
+        (void)dmeSet(kPaPowerModeUserData0 + 3, 0, kDlFc0ProtectionTimeout);
+        (void)dmeSet(kPaPowerModeUserData0 + 4, 0, kDlTc0ReplayTimeout);
+        (void)dmeSet(kPaPowerModeUserData0 + 5, 0, kDlAfc0ReqTimeout);
+        (void)dmeSet(kDmeLocalFc0ProtectionTimeout, 0, kDlFc0ProtectionTimeout);
+        (void)dmeSet(kDmeLocalTc0ReplayTimeout, 0, kDlTc0ReplayTimeout);
+        (void)dmeSet(kDmeLocalAfc0ReqTimeout, 0, kDlAfc0ReqTimeout);
+
+        const uint32_t mode = (kFastMode << 4) | kFastMode;
+        uint32_t res = 0xFF;
+        const bool ok = uicCmd(kUicDmeSet, static_cast<uint32_t>(kPaPowerMode) << 16, 0, mode, &res, nullptr);
+        if (!ok || res != 0) {
+          ufslog("DPD2329-UFS: HS-G%u Rate-%c DME_SET failed ok=%d res=0x%x\n",
+                 gear, series == 2 ? 'B' : 'A', ok ? 1 : 0, res);
+          continue;
+        }
+        const uint64_t dl = deadlineAfterMs(200);
+        uint32_t upmcrs = 1;
+        for (;;) {
+          upmcrs = (readReg(ufs, kHcs) >> kHcsUpmcrsShift) & kHcsUpmcrsMask;
+          if (upmcrs == kPwrOk || mach_absolute_time() >= dl) break;
+          __asm__ volatile("yield" ::: "memory");
+        }
+        uint32_t now = 0;
+        (void)dmeGet(kPaPowerMode, 0, &now);
+        ufslog("DPD2329-UFS: HS-G%u Rate-%c lanes=%u UPMCRS=%u PA_PWRMODE=0x%x\n",
+               gear, series == 2 ? 'B' : 'A', lanes, upmcrs, now);
+        if (upmcrs == kPwrOk && now == mode) {
+          IOSleep(10);
+          return true;
+        }
+      }
+    }
+    ufslog("DPD2329-UFS: HS gear-up unavailable, staying at PWM\n");
+    return false;
+  }
+
   bool bringUp() {
     utpGate = IOLockAlloc();
     if (!utpGate) return false;
@@ -1204,6 +1298,7 @@ struct MtkUfsHost {
            readReg(ufs, kHce), readReg(ufs, kHcs), readReg(ufs, kIe));
     if (!linkUp()) return false;
     if (!readDescriptors()) return false;
+    (void)gearUpHighSpeed();
     if (!discoverShngroot()) return false;
     return true;
   }
