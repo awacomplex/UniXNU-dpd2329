@@ -1,0 +1,19 @@
+From: dpd2329 bringup
+Subject: Darwin 26/macOS 27.3: expose security.mac.lockdown_mode_state_public sysctl
+
+macOS 27.3's os_lockdown_mode_enabled() queries
+security.mac.lockdown_mode_state_public via sysctlbyname() and aborts launchd
+(PID 1) via _abort_report_np() when ENOENT is returned. Expose it read-only
+with CTLFLAG_ANYBODY matching the Darwin 26 ABI.
+
+diff --git a/bsd/kern/lockdown_mode.c b/bsd/kern/lockdown_mode.c
+--- a/bsd/kern/lockdown_mode.c
++++ b/bsd/kern/lockdown_mode.c
+@@ -39,6 +39,7 @@ int lockdown_mode_state = 0;
+ 
+ SYSCTL_DECL(_security_mac);
+ SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state, CTLFLAG_RD | CTLFLAG_LOCKED, &lockdown_mode_state, 0, "Lockdown Mode state");
++SYSCTL_INT(_security_mac, OID_AUTO, lockdown_mode_state_public, CTLFLAG_RD | CTLFLAG_LOCKED | CTLFLAG_ANYBODY, &lockdown_mode_state, 0, "Lockdown Mode state (public)");
+ 
+ __startup_func
+ void
