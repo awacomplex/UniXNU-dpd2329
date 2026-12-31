@@ -1452,3 +1452,126 @@ extern "C" bool dpd2329_ufs_bringup_and_publish(IOService *provider) {
   }
   return true;
 }
+
+#include <IOKit/IOBSD.h>
+#include <sys/param.h>
+#include <sys/types.h>
+
+namespace {
+bool isPinnedMacos27Uuid(const char *uuid) {
+  static const char *const kPinned[3] = {
+      "84581E99-85BE-4957-AC53-2947E887B3E4",  // OS (Macintosh HD)
+      "6678E466-2F88-4C56-9408-DC7361BAA0BA",  // Cryptex1,SystemOS
+      "F2AEA010-C8EB-4AF8-92A9-4B90781CD668",  // Cryptex1,AppOS
+  };
+  for (const char *p : kPinned) {
+    if (strcmp(uuid, p) == 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool chainReachesDpd2329Ufs(IOService *media) {
+  unsigned depth = 0;
+  for (IOService *cur = media; cur && depth < 64; cur = cur->getProvider(), ++depth) {
+    for (NativeMtkUfsBlock *dev : gDevices) {
+      if (dev && cur == dev) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+}  // namespace
+
+extern "C" int native_verified_block_root_authorized(dev_t device) {
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSDictionary *props = OSDictionary::withCapacity(2);
+  OSNumber *mjr = OSNumber::withNumber(static_cast<unsigned>(major(static_cast<uint32_t>(device))), 32);
+  OSNumber *mnr = OSNumber::withNumber(static_cast<unsigned>(minor(static_cast<uint32_t>(device))), 32);
+  bool ready = matching && props && mjr && mnr &&
+               props->setObject(kIOBSDMajorKey, mjr) &&
+               props->setObject(kIOBSDMinorKey, mnr) &&
+               matching->setObject("IOPropertyMatch", props);
+  OSSafeReleaseNULL(mnr);
+  OSSafeReleaseNULL(mjr);
+  OSSafeReleaseNULL(props);
+  OSIterator *it = ready ? IOService::getMatchingServices(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  if (!it) {
+    return 0;
+  }
+  unsigned matches = 0;
+  int authorized = 0;
+  while (OSObject *obj = it->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, obj);
+    if (!media) continue;
+    if (++matches != 1) {
+      authorized = 0;
+      break;
+    }
+    OSString *uuid = OSDynamicCast(OSString, media->getProperty("UUID"));
+    if (uuid && uuid->getLength() == 36 &&
+        isPinnedMacos27Uuid(uuid->getCStringNoCopy()) &&
+        chainReachesDpd2329Ufs(media)) {
+      authorized = 1;
+    }
+  }
+  it->release();
+  return (matches == 1) ? authorized : 0;
+}
+
+extern "C" int native_verified_block_volume_device(const char *uuid, dev_t *device,
+                                                   char *path, size_t size) {
+  if (!uuid || !device || !path || size < 10 || strlen(uuid) != 36) {
+    return 0;
+  }
+  *device = NODEV;
+  path[0] = 0;
+  OSDictionary *matching = IOService::serviceMatching("IOMedia");
+  OSDictionary *props = OSDictionary::withCapacity(1);
+  OSString *wanted = OSString::withCString(uuid);
+  bool ready = matching && props && wanted &&
+               props->setObject("UUID", wanted) &&
+               matching->setObject("IOPropertyMatch", props);
+  OSSafeReleaseNULL(wanted);
+  OSSafeReleaseNULL(props);
+  OSIterator *it = ready ? IOService::getMatchingServices(matching) : nullptr;
+  OSSafeReleaseNULL(matching);
+  if (!it) {
+    return 0;
+  }
+  unsigned matches = 0;
+  int ok = 0;
+  dev_t cand = NODEV;
+  char candPath[64] = {};
+  while (OSObject *obj = it->getNextObject()) {
+    IOService *media = OSDynamicCast(IOService, obj);
+    if (!media) continue;
+    if (++matches != 1) {
+      ok = 0;
+      break;
+    }
+    OSString *name = OSDynamicCast(OSString, media->getProperty(kIOBSDNameKey));
+    OSNumber *mjr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMajorKey));
+    OSNumber *mnr = OSDynamicCast(OSNumber, media->getProperty(kIOBSDMinorKey));
+    if (!name || !mjr || !mnr || !name->getLength() ||
+        name->getLength() >= sizeof(candPath) - 6 || name->getLength() >= size - 6) {
+      continue;
+    }
+    cand = static_cast<dev_t>(makedev(mjr->unsigned32BitValue(), mnr->unsigned32BitValue()));
+    if (!chainReachesDpd2329Ufs(media) || !isPinnedMacos27Uuid(uuid)) {
+      continue;
+    }
+    snprintf(candPath, sizeof(candPath), "/dev/%s", name->getCStringNoCopy());
+    ok = 1;
+  }
+  it->release();
+  if (!ok || matches != 1) {
+    return 0;
+  }
+  *device = cand;
+  strlcpy(path, candPath, size);
+  return 1;
+}

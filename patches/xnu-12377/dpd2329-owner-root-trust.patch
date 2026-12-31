@@ -1,0 +1,120 @@
+From: dpd2329 bringup
+Subject: vivo Pad3 Pro (DPD2329): authorize read-only SHNGROOT OS root and union-mount SystemOS cryptex
+
+Allows bsd_init() to accept the read-only OS APFS volume verified by
+NativeMtkUfsBlock (84581E99-85BE-4957-AC53-2947E887B3E4) when Apple seal
+authentication returns an error, and union-mounts the SystemOS cryptex
+(6678E466-2F88-4C56-9408-DC7361BAA0BA) at "/" before exec'ing /sbin/launchd.
+
+diff --git a/bsd/kern/bsd_init.c b/bsd/kern/bsd_init.c
+index 9c70d1f8..d2329101 100644
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -1080,6 +1080,21 @@ bsd_init(void)
+ 				native_owner_root_checkpoint(autherr, owner, device);
+ 			}
+ #endif
++			if (autherr && !owner_authorized) {
++				extern int native_verified_block_root_authorized(dev_t) __attribute__((weak_import));
++				if (&native_verified_block_root_authorized) {
++					mount_t dpd_rm = vnode_mount(rootvnode);
++					vnode_t dpd_dv = dpd_rm ? vfs_devvp(dpd_rm) : NULLVP;
++					dev_t dpd_dev = dpd_dv ? vnode_specrdev(dpd_dv) : NODEV;
++					int dpd_ro = dpd_rm && ((vfs_flags(dpd_rm) & MNT_RDONLY) != 0);
++					if (dpd_dv) vnode_put(dpd_dv);
++					if (dpd_ro && dpd_dev != NODEV && native_verified_block_root_authorized(dpd_dev)) {
++						owner_authorized = 1;
++						printf("DPD2329-ROOT: authorized read-only OS root dev=0x%x (apple_autherr=%d)\n",
++						    (unsigned)dpd_dev, autherr);
++					}
++				}
++			}
+ 			if (autherr && !owner_authorized) {
+ 				panic("rootvp not authenticated after mounting");
+ 			}
+diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
+index 9969eb6f..d2329202 100644
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -8187,6 +8187,70 @@ done:
+ }
+ #endif
+ 
++static int
++dpd2329_mount_systemos(proc_t p, user_addr_t scratch)
++{
++	extern int native_verified_block_root_authorized(dev_t) __attribute__((weak_import));
++	extern int native_verified_block_volume_device(const char *, dev_t *, char *, size_t) __attribute__((weak_import));
++	extern void commpage_update_dyld_flags(uint64_t);
++	if (!&native_verified_block_root_authorized || !&native_verified_block_volume_device) {
++		return ENOENT;
++	}
++	mount_t root_mount = vnode_mount(rootvnode);
++	vnode_t dev_vp = root_mount ? vfs_devvp(root_mount) : NULLVP;
++	dev_t root_dev = dev_vp ? vnode_specrdev(dev_vp) : NODEV;
++	if (dev_vp) vnode_put(dev_vp);
++	if (!root_mount || !(vfs_flags(root_mount) & MNT_RDONLY) || root_dev == NODEV ||
++	    !native_verified_block_root_authorized(root_dev)) {
++		printf("DPD2329-CRYPTEX: root not authorized (dev=0x%x)\n", (unsigned)root_dev);
++		return EAUTH;
++	}
++	dev_t sys_dev = NODEV;
++	char dev_path[64] = {0};
++	if (!native_verified_block_volume_device("6678E466-2F88-4C56-9408-DC7361BAA0BA",
++	    &sys_dev, dev_path, sizeof(dev_path))) {
++		printf("DPD2329-CRYPTEX: SystemOS volume not found\n");
++		return ENOENT;
++	}
++	printf("DPD2329-CRYPTEX: mounting SystemOS %s (dev=0x%x) union at /\n",
++	    dev_path, (unsigned)sys_dev);
++	user64_addr_t spec = scratch + 0x160;
++	uint8_t mount_data[0x150] = {0};
++	uint64_t mount_flags = MNT_RDONLY;
++	uint16_t mount_mode = 1;
++	uint32_t anon_owner = 99;
++	memcpy(mount_data, &spec, sizeof(spec));
++	memcpy(mount_data + 8, &mount_flags, sizeof(mount_flags));
++	memcpy(mount_data + 16, &mount_mode, sizeof(mount_mode));
++	memcpy(mount_data + 0x144, &anon_owner, sizeof(anon_owner));
++	memcpy(mount_data + 0x148, &anon_owner, sizeof(anon_owner));
++	struct mount_args req = {
++		.type = scratch + 0x100,
++		.path = scratch + 0x120,
++		.flags = (int)(MNT_RDONLY | MNT_UNION),
++		.data = scratch + 0x200,
++	};
++	int err = copyout("apfs", req.type, 5);
++	if (!err) err = copyout("/", req.path, 2);
++	if (!err) err = copyout(dev_path, spec, strlen(dev_path) + 1);
++	if (!err) err = copyout(mount_data, req.data, sizeof(mount_data));
++	if (err) {
++		printf("DPD2329-CRYPTEX: copyout failed err=%d\n", err);
++		return err;
++	}
++	int32_t rv = 0;
++	err = mount(p, &req, &rv);
++	if (err) {
++		printf("DPD2329-CRYPTEX: mount failed err=%d\n", err);
++		return err;
++	}
++	dyld_flags |= UINT64_C(8);
++	commpage_update_dyld_flags(dyld_flags);
++	printf("DPD2329-CRYPTEX: SystemOS union mounted at / (dyld_flags=0x%llx)\n",
++	    (unsigned long long)dyld_flags);
++	return 0;
++}
++
+ static int
+ load_init_program_at_path(proc_t p, user_addr_t scratch_addr, const char* path, user_addr_t envp)
+ {
+@@ -9117,5 +9181,10 @@ load_init_program(proc_t p)
+ 	    VM_MAP_KERNEL_FLAGS_ANYWHERE());
+ 	user_addr_t init_envp = USER_ADDR_NULL;
+ #if defined(XNU_OWNER_CACHE_MOUNT) && XNU_OWNER_CACHE_MOUNT
+ 	boot_progress_stage("SystemOS mount enter");
++#else
++	{
++		int dpd_ce = dpd2329_mount_systemos(p, (user_addr_t)scratch_addr);
++		if (dpd_ce) printf("DPD2329-CRYPTEX: continue without union (err=%d)\n", dpd_ce);
++	}
+ #endif
