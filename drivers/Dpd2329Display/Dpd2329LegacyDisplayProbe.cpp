@@ -61,7 +61,7 @@ IOReturn qcom_dsi_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
 IOReturn sheng_backlight_set_level(int32_t) { return kIOReturnUnsupported; }
 IOReturn qcom_dsi_backlight_set_nits(int32_t) { return kIOReturnUnsupported; }
 void sheng_display_standby_notify(bool) {}
-bool sheng_display_standby_mmio_ready(void) { return false; }
+bool sheng_display_standby_mmio_ready(void) { return true; }
 bool sheng_display_standby_wait_awake(void) { return true; }
 uint32_t native_ufs_dpu_map(unsigned, const uint64_t *, unsigned) { return 0; }
 volatile uint32_t native_ufs_dpu_state = 0;
