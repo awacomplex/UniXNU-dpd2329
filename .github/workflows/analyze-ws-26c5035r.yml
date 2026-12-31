@@ -9,7 +9,7 @@ permissions:
 jobs:
   analyze:
     runs-on: macos-26
-    timeout-minutes: 20
+    timeout-minutes: 15
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     steps:
@@ -53,35 +53,24 @@ jobs:
           KEY=$(ipsw fw aea --key "work/sysos.dmg.aea" | grep '^base64:' | head -n 1)
           /usr/bin/aea decrypt -i "work/sysos.dmg.aea" -o "work/sysos.dmg" -key-value "$KEY"
           rm -f "work/sysos.dmg.aea"
-          ls -lh work/
 
-      - name: Extract and analyze SkyLight + QuartzCore (fast)
+      - name: Extract and inspect SkyLight + QuartzCore
         run: |
           set -euo pipefail
           mkdir -p mnt_sys out
           hdiutil attach -readonly -nobrowse -mountpoint mnt_sys work/sysos.dmg
-          DSC="mnt_sys/System/Library/Caches/com.apple.dyld/dyld_shared_cache_arm64e"
+          DSC="mnt_sys/System/Library/dyld/dyld_shared_cache_arm64e"
           if [ ! -f "$DSC" ]; then
             DSC=$(find mnt_sys -name "dyld_shared_cache_arm64e" 2>/dev/null | head -n 1)
           fi
           echo "=== DSC: $DSC ==="
-          ipsw dyld symaddr "$DSC" --image SkyLight --pattern 'WSSystemCanComposite|WSCompositorActivate|WSCompositeDestination|WSDisplay.*Format' --all 2>&1 | tee out/skylight_syms.txt || true
-          echo "=== SKYLIGHT SYMS ==="
-          head -n 80 out/skylight_syms.txt || true
-          echo "=== DISASM .03+0x5de1134 (framebuffer_pixel_format) ==="
+          ipsw dyld symaddr "$DSC" _WSSystemCanCompositeWithMetal 2>&1 || true
+          ipsw dyld extract "$DSC" /System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight --output out/ 2>&1 || ipsw dyld extract "$DSC" SkyLight --output out/ 2>&1
+          ipsw dyld extract "$DSC" /System/Library/Frameworks/QuartzCore.framework/Versions/A/QuartzCore --output out/ 2>&1 || ipsw dyld extract "$DSC" QuartzCore --output out/ 2>&1
+          ls -lh out/
           python3 - "$DSC" <<'PY'
-          import re, subprocess, sys
+          import glob, os, re, struct, subprocess, sys
           dsc = sys.argv[1]
-          # Read mappings from DSC headers (instant!)
-          r = subprocess.run(["ipsw", "dyld", "info", dsc, "--header"], capture_output=True, text=True, timeout=60)
-          print((r.stdout or r.stderr)[:4000])
-          # Grab .03+0x5de1134 raw bytes
-          p03 = dsc + ".03"
-          with open(p03, "rb") as f:
-              f.seek(0x5de1134 - 16)
-              print(".03+0x5de1134 raw:", f.read(48).hex())
-          # Map VA -> (file, fileoff) using ipsw dyld info on sub-caches or Python parsing of dyld_cache_mapping_info
-          import struct, glob, os
           subfiles = sorted(glob.glob(dsc + ".*")) + [dsc]
           mappings = []
           for sf in subfiles:
@@ -102,36 +91,58 @@ jobs:
                   if a0 <= va < a1:
                       return name, foff + (va - a0)
               return None, None
-          # Disassemble SkyLight key symbols found
-          syms_txt = open("out/skylight_syms.txt").read()
-          seen = set()
-          for m in re.finditer(r"(0x[0-9a-fA-F]{9,16}):\s*(\S+)", syms_txt):
-              va, name = int(m.group(1), 16), m.group(2)
-              if name in seen or len(seen) >= 8:
-                  continue
-              seen.add(name)
-              fn, foff = va_to_file(va)
-              print(f"\n=== {name} @ {hex(va)} -> {fn}+{hex(foff) if foff is not None else '?'} ===")
-              if fn and foff is not None:
-                  full = os.path.join(os.path.dirname(dsc), fn)
-                  with open(full, "rb") as f:
-                      f.seek(foff)
-                      raw = f.read(64)
-                  print("raw[0..64]:", raw.hex())
-                  rd = subprocess.run(["ipsw", "dyld", "disass", dsc, "--vaddr", hex(va), "--count", "45"], capture_output=True, text=True, timeout=60)
-                  print((rd.stdout or rd.stderr)[:4000])
-          # Also dump bytes around .03+0x5de1134
-          va03 = None
-          for a0, a1, name, foff in mappings:
-              if name.endswith(".03") and foff <= 0x5de1134 < foff + (a1 - a0):
-                  va03 = a0 + (0x5de1134 - foff)
-                  break
-          print(f"\n=== .03+0x5de1134 -> VA {hex(va03) if va03 else '?'} ===")
-          if va03:
-              rd = subprocess.run(["ipsw", "dyld", "disass", dsc, "--vaddr", hex(va03 - 0x40), "--count", "40"], capture_output=True, text=True, timeout=60)
-              print((rd.stdout or rd.stderr)[:4000])
+          def dump_sym_list(path, pat):
+              r = subprocess.run(["xcrun", "nm", "-n", path], capture_output=True, text=True)
+              rx = re.compile(pat, re.I)
+              hits = []
+              for ln in r.stdout.splitlines():
+                  if rx.search(ln):
+                      hits.append(ln)
+              return hits
+          def dis_at(path, va, n_insns=60):
+              r = subprocess.run(["xcrun", "objdump", "-d", f"--start-address={hex(va)}", f"--stop-address={hex(va + n_insns*4)}", path], capture_output=True, text=True)
+              return r.stdout
+
+          sl = "out/SkyLight"
+          qc = "out/QuartzCore"
+          print("=== SKYLIGHT MATCHING SYMS ===")
+          sl_hits = dump_sym_list(sl, r"WSSystemCanComposite|WSCompositorActivate|WSCompositeDestinationCreateWithIOSurface|WSCanComposite|NoMetal|WSDisplayGet.*Format|compression")
+          for h in sl_hits[:60]:
+              print(" ", h)
+          print("=== SKYLIGHT DISASM ===")
+          for target in ("_WSSystemCanCompositeWithMetal", "_WSCompositorActivateDefault", "_WSCompositeDestinationCreateWithIOSurface"):
+              found = [h for h in sl_hits if h.endswith(" " + target) or h.endswith(" " + target + "+") or (" " + target + " ") in h]
+              if not found:
+                  # broader match
+                  found = [h for h in sl_hits if target in h]
+              print(f"\n--- TARGET: {target} (matches={len(found)}) ---")
+              for h in found[:2]:
+                  print("  SYM:", h)
+                  m = re.match(r"([0-9a-fA-F]+)\s+\S+\s+(\S+)", h.strip())
+                  if m:
+                      va = int(m.group(1), 16)
+                      fn, foff = va_to_file(va)
+                      print(f"  FILE: {fn}+{hex(foff) if foff is not None else '?'}")
+                      if fn and foff is not None:
+                          full = os.path.join(os.path.dirname(dsc), fn)
+                          with open(full, "rb") as f:
+                              f.seek(foff)
+                              print(f"  RAW[0..64]: {f.read(64).hex()}")
+                      print(dis_at(sl, va, 55)[:5000])
+
+          # Also search SkyLight for exact string "WSSystemCanCompositeWithMetal" or "WSCompositeDestinationCreateWithIOSurface"
+          print("\n=== SKYLIGHT STRING SEARCH ===")
+          sl_bytes = open(sl, "rb").read()
+          for s in (b"WSSystemCanCompositeWithMetal", b"WSCompositeDestinationCreateWithIOSurface", b"unsupported", b"compressed"):
+              idx = sl_bytes.find(s)
+              print(f"  {s.decode()}: {hex(idx) if idx >= 0 else None}")
+
+          print("\n=== QUARTZCORE MATCHING SYMS ===")
+          qc_hits = dump_sym_list(qc, r"framebuffer_pixel_format|compression|uncompressed|virtualized|can_composite|supports_compression")
+          for h in qc_hits[:60]:
+              print(" ", h)
+          # Check VA 0x18e1e1134 (.03+0x5de1134)
+          print("\n=== QUARTZCORE DISASM AROUND 0x18e1e1134 (.03+0x5de1134) ===")
+          print(dis_at(qc, 0x18e1e1134 - 0x40, 40)[:4000])
           PY
-          # Also check QuartzCore framebuffer / compression symbol names
-          echo "=== QUARTZCORE SYMS ==="
-          ipsw dyld symaddr "$DSC" --image QuartzCore --pattern 'framebuffer_pixel_format|compression|uncompressed' --all 2>&1 | head -n 60 || true
           hdiutil detach mnt_sys || true
