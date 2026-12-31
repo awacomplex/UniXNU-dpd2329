@@ -91,6 +91,10 @@ kernel_args = [
   "uefi-watchdog=1",
   "dpd2329-ufs=1",
   "armcpu-self-ipi=1",
+  # MT6989 GICD_TYPER=0x3079051e supports INTIDs 0..991 only; upstream ArmCpu's
+  # default armcpu-spi-ipi=1 (SPI 1004..1011) is invalid here. Native ICC_SGI1R_EL1
+  # (SGI 0) delivers in 3 counter ticks (~230 ns) with zero traps.
+  "armcpu-spi-ipi=0",
   "disable-watchdogd=1",
   "dpd2329-wdt-max=0",
 ]
