@@ -34,6 +34,7 @@ jobs:
           repository: UniXNU/UniXNU
           ref: ${{ inputs.unixnu_ref }}
           path: unixnu
+          submodules: recursive
 
       - name: Setup Python 3.13
         uses: actions/setup-python@v5
