@@ -244,8 +244,58 @@ public:
         (out / (dst.stem + ".log")).write_text(res.stdout)
         require(res.returncode == 0, f"{src.name} compile failed:\n{res.stdout[-6000:]}")
 
+    # Stage a private copy of NativeLegacyDisplay.cpp with lock-free start() breadcrumbs.
+    staged_gop = out / "NativeLegacyDisplay.cpp"
+    src_text = gop_src.read_text(encoding="utf-8")
+    patches = [
+        (
+            'extern "C" void native_legacy_registration_observed(IOService *);',
+            'extern "C" void native_legacy_registration_observed(IOService *);\nextern "C" void dpd2329_fb_trace(const char *);',
+        ),
+        (
+            'if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\\n");',
+            'dpd2329_fb_trace("DPD2329-FB: S1 attrs\\n");\n                if(valid && !publishDisplayAttributes(width,height))IOLog("NativeLegacyDisplay: display attributes not published\\n");\n                dpd2329_fb_trace("DPD2329-FB: S2 after-attrs\\n");',
+        ),
+        (
+            'if(valid)publishDisplayContainer(width,height);',
+            'if(valid){dpd2329_fb_trace("DPD2329-FB: S3 container\\n");publishDisplayContainer(width,height);dpd2329_fb_trace("DPD2329-FB: S4 after-container\\n");}',
+        ),
+        (
+            'if(valid)native_legacy_hotplug_notify(this,1);',
+            'if(valid){dpd2329_fb_trace("DPD2329-FB: S5 hotplug\\n");native_legacy_hotplug_notify(this,1);dpd2329_fb_trace("DPD2329-FB: S6 after-hotplug\\n");}',
+        ),
+        (
+            'if(!IOMobileFramebufferLegacy::start(provider))return false;',
+            'dpd2329_fb_trace("DPD2329-FB: S0 super-start\\n");\n        if(!IOMobileFramebufferLegacy::start(provider))return false;\n        dpd2329_fb_trace("DPD2329-FB: S7 after-super-start\\n");',
+        ),
+        (
+            'if(primary && bootMapping)announcePoweredByFirmware();',
+            'if(primary && bootMapping){dpd2329_fb_trace("DPD2329-FB: S8 power-announce\\n");announcePoweredByFirmware();dpd2329_fb_trace("DPD2329-FB: S9 after-power-announce\\n");}',
+        ),
+        (
+            'PMinit();__atomic_store_n(&logicalPM,initialized,__ATOMIC_RELEASE);',
+            'dpd2329_fb_trace("DPD2329-FB: S10 pminit\\n");PMinit();__atomic_store_n(&logicalPM,initialized,__ATOMIC_RELEASE);',
+        ),
+        (
+            'startVsync();startDirect();',
+            'dpd2329_fb_trace("DPD2329-FB: S11 vsync-direct\\n");startVsync();startDirect();dpd2329_fb_trace("DPD2329-FB: S12 start-done\\n");',
+        ),
+        (
+            'OSObject *timing=native_legacy_ioav_timing(timingData,2,4);',
+            'dpd2329_fb_trace("DPD2329-FB: A1 ioav-timing\\n");OSObject *timing=native_legacy_ioav_timing(timingData,2,4);dpd2329_fb_trace("DPD2329-FB: A2 ioav-color\\n");',
+        ),
+        (
+            'setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess &&',
+            '(dpd2329_fb_trace("DPD2329-FB: A3 set-digital-mode\\n"), setDigitalOutMode(kDisplayColorID,kDisplayTimingID)==kIOReturnSuccess) &&',
+        ),
+    ]
+    for old, new in patches:
+        require(src_text.count(old) == 1, f"breadcrumb anchor count != 1: {old[:60]}")
+        src_text = src_text.replace(old, new)
+    staged_gop.write_text(src_text, encoding="utf-8")
+
     gop_obj = out / "NativeLegacyDisplay.o"
-    compile_cpp(gop_src, gop_obj)
+    compile_cpp(staged_gop, gop_obj)
     raw = gop_obj.read_bytes()
     check_object(raw, "NativeLegacyDisplay")
 

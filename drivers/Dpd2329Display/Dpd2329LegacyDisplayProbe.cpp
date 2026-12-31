@@ -113,10 +113,15 @@ static volatile uint32_t gDisplayStarted = 0;
 static volatile uint32_t gDisplayHbCount = 0;
 
 static void fb_log(const char *msg) {
-    printf("%s", msg);
     if (&dpd2329_pstore_puts) {
         dpd2329_pstore_puts(msg);
+    } else {
+        printf("%s", msg);
     }
+}
+
+extern "C" void dpd2329_fb_trace(const char *tag) {
+    fb_log(tag);
 }
 
 extern "C" {
@@ -406,9 +411,10 @@ void dpd2329_legacy_display_start(void) {
         return;
     }
     native_legacy_object_size = display->getMetaClass()->getClassSize();
-    native_legacy_parent_match = (display->metaCast("IOMobileFramebufferLegacy") &&
-                                  display->metaCast("IOMobileFramebuffer") &&
-                                  display->metaCast("IOService"));
+    int mc1 = display->metaCast("IOMobileFramebufferLegacy") != nullptr;
+    int mc2 = display->metaCast("IOMobileFramebuffer") != nullptr;
+    int mc3 = display->metaCast("IOService") != nullptr;
+    native_legacy_parent_match = (mc1 && mc2 && mc3);
     native_legacy_stage = 3;
     native_legacy_init_result = display->init();
     if (!native_legacy_init_result) {
@@ -435,9 +441,10 @@ void dpd2329_legacy_display_start(void) {
     OSSafeReleaseNULL(matching);
 
     {
-        char msg[160];
-        snprintf(msg, sizeof(msg), "DPD2329-FB: init=%u parent=%u sz=%u iosurf_st=%d found=%u\n",
-                 native_legacy_init_result, native_legacy_parent_match,
+        char msg[192];
+        snprintf(msg, sizeof(msg), "DPD2329-FB: init=%u mc=%d/%d/%d cls=%s sz=%u iosurf_st=%d found=%u\n",
+                 native_legacy_init_result, mc1, mc2, mc3,
+                 display->getMetaClass()->getClassName() ? display->getMetaClass()->getClassName() : "?",
                  native_legacy_object_size, native_legacy_surface_status,
                  native_legacy_surface_found);
         fb_log(msg);
