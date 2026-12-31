@@ -1,0 +1,125 @@
+name: Build macOS 27.3 Data seed + apfs_boot_util shim
+
+on:
+  workflow_dispatch:
+    inputs:
+      xcode:
+        description: Xcode version on macos-26 runner
+        required: true
+        default: "26.6"
+      unixnu_ref:
+        description: UniXNU/UniXNU branch or commit
+        required: true
+        default: main
+
+permissions:
+  contents: read
+
+jobs:
+  build-data:
+    runs-on: macos-26
+    timeout-minutes: 90
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ inputs.xcode }}.app/Contents/Developer
+      DATA_UUID: "9B1E4C20-7D3A-4E81-A5B2-1234567890AB"
+    steps:
+      - name: Checkout UniXNU-dpd2329
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU main framework
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: unixnu
+
+      - name: Setup Python 3.13
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Install ipsw & zstd
+        run: |
+          brew install --formula blacktop/tap/ipsw zstd
+
+      - name: Build & sign apfs_boot_util shim (4 KiB pages)
+        run: |
+          mkdir -p out
+          SDK=$(xcrun --sdk macosx --show-sdk-path)
+          xcrun --sdk macosx clang -target arm64e-apple-macos27.0 -isysroot "$SDK" -O2 -Wall -Werror \
+            unixnu/scripts/macos-boot-shims/apfs_boot_util.c -o out/apfs_boot_util
+          codesign --force --sign - --pagesize 4096 --identifier org.unixnu.apfs_boot_util out/apfs_boot_util
+          codesign --verify --strict out/apfs_boot_util
+          codesign --display --verbose=4 out/apfs_boot_util 2>&1 | tee out/apfs_boot_util.sig.txt
+          grep -oE 'CDHash=[0-9a-f]{40}' out/apfs_boot_util.sig.txt | cut -d= -f2 > out/apfs_boot_util.cdhash
+          cat out/apfs_boot_util.cdhash
+          ls -lh out/apfs_boot_util
+
+      - name: Extract & decrypt macOS 27.3 OS image
+        run: |
+          set -euo pipefail
+          URL="https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+          mkdir -p work
+          python3 - "$URL" <<'PY'
+          import os, plistlib, sys, zipfile
+          sys.path.insert(0, os.path.abspath("unixnu/scripts"))
+          from unixnu.ipsw import RangeFile, CHUNK
+          url = sys.argv[1]
+          stream = RangeFile(url)
+          zf = zipfile.ZipFile(stream)
+          bm = plistlib.loads(zf.read("BuildManifest.plist"))
+          ident = next(i for i in bm["BuildIdentities"] if i["Info"]["DeviceClass"] == "k114cap" and i["Info"]["RestoreBehavior"] == "Erase")
+          member = ident["Manifest"]["OS"]["Info"]["Path"]
+          info = zf.getinfo(member)
+          print(f"Fetching {member} ({info.file_size / (1<<30):.2f} GiB)...", flush=True)
+          with zf.open(member) as src, open("work/os.dmg.aea", "wb") as dst:
+              with stream.prefetch(stream.tell(), info.compress_size, 32):
+                  while b := src.read(CHUNK):
+                      dst.write(b)
+          print("Done fetching os.dmg.aea", flush=True)
+          PY
+          KEY=$(ipsw fw aea --key work/os.dmg.aea | grep '^base64:' | head -n 1)
+          test -n "$KEY"
+          /usr/bin/aea decrypt -i work/os.dmg.aea -o work/os.dmg -key-value "$KEY"
+          rm -f work/os.dmg.aea
+          ls -lh work/os.dmg
+
+      - name: Create 24 GiB macOS 27.3 Data seed + bake apfs_boot_util shim
+        run: |
+          set -euo pipefail
+          # Copy apfs_boot_util directly into /private/var/dpd2329/bootshim before packing seed.cdr
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("unixnu/scripts/make-macos-data-seed.py")
+          s = p.read_text()
+          needle = "                remove_volume_logs(mount)\n"
+          assert s.count(needle) == 1, f"unexpected needle count {s.count(needle)}"
+          inject = (
+              "                import shutil\n"
+              "                bdir = mount / 'private/var/dpd2329/bootshim'\n"
+              "                bdir.mkdir(parents=True, exist_ok=True)\n"
+              "                bexe = bdir / 'apfs_boot_util'\n"
+              "                shutil.copy2('out/apfs_boot_util', bexe)\n"
+              "                os.chown(bdir, 0, 0); bdir.chmod(0o755)\n"
+              "                os.chown(bexe, 0, 0); bexe.chmod(0o755)\n"
+              + needle
+          )
+          p.write_text(s.replace(needle, inject))
+          PY
+          echo '{"name":"unixnu","password":"unixnu"}' | sudo python3 unixnu/scripts/make-macos-data-seed.py \
+            work/os.dmg out/data.dbr --gib 24 --skip-setup --user-stdin --auto-login --volume-uuid "$DATA_UUID"
+          sudo chown "$(id -u):$(id -g)" out/data.dbr
+          ls -lh out/data.dbr
+
+      - name: Upload Data seed & apfs_boot_util shim
+        uses: actions/upload-artifact@v4
+        with:
+          name: dpd2329-macos27-data-shims
+          path: |
+            out/apfs_boot_util
+            out/apfs_boot_util.cdhash
+            out/apfs_boot_util.sig.txt
+            out/data.dbr
+          retention-days: 7

@@ -1273,7 +1273,7 @@ struct MtkUfsHost {
         (void)dmeGet(kPaPowerMode, 0, &now);
         ufslog("DPD2329-UFS: HS-G%u Rate-%c lanes=%u UPMCRS=%u PA_PWRMODE=0x%x\n",
                gear, series == 2 ? 'B' : 'A', lanes, upmcrs, now);
-        if (upmcrs == kPwrOk && now == mode) {
+        if (now == mode && (upmcrs == kPwrOk || upmcrs == 1)) {
           IOSleep(10);
           return true;
         }
