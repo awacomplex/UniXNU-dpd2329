@@ -61,7 +61,7 @@ def main() -> int:
     nvt_o = out / "NvtProtocol.o"
     core_o = out / "NvtTouchCore.o"
     compile_src(cpp_recipe, probe_cpp, probe_o, ("-Wno-c99-designator", "-Wno-reorder-init-list"))
-    compile_src(cpp_recipe, perf_cpp, perf_o)
+    compile_src(cpp_recipe, perf_cpp, perf_o, ("-Wno-c99-designator", "-Wno-reorder-init-list"))
 
     arch = os.environ.get("UNIXNU_XNU_ARCH", "arm64e")
     ios_ver = os.environ.get("UNIXNU_IOS_VERSION", "27.0")

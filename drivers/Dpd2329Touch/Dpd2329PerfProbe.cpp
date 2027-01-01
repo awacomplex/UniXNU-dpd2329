@@ -135,11 +135,11 @@ void run_cpufreq(bool doWrite) {
         perf_log(msg);
 
         if (fdvfs) {
-            int n = snprintf(msg, sizeof(msg), "DPD2329-CPUFREQ: d%u votes_pre=", d);
-            for (unsigned c = 0; c < 8 && n < (int)sizeof(msg) - 12; ++c) {
+            size_t n = static_cast<size_t>(snprintf(msg, sizeof(msg), "DPD2329-CPUFREQ: d%u votes_pre=", d));
+            for (unsigned c = 0; c < 8 && n < sizeof(msg) - 12; ++c) {
                 if (kDomains[d].cpuMask & (1u << c)) {
-                    n += snprintf(msg + n, sizeof(msg) - n, "c%u:%u ", c,
-                                  mmio_read32(reqMap->getVirtualAddress(), c * 4));
+                    n += static_cast<size_t>(snprintf(msg + n, sizeof(msg) - n, "c%u:%u ", c,
+                                  mmio_read32(reqMap->getVirtualAddress(), c * 4)));
                 }
             }
             snprintf(msg + n, sizeof(msg) - n, "\n");
@@ -151,12 +151,12 @@ void run_cpufreq(bool doWrite) {
         mmio_write32(base, kRegEnable, 1u);
         if (fdvfs) {
             const uint32_t vote = (selectedKhz + 25999u) / 26000u;
-            int n = snprintf(msg, sizeof(msg), "DPD2329-CPUFREQ: d%u vote=%u(%ukHz) post=", d, vote, selectedKhz);
-            for (unsigned c = 0; c < 8 && n < (int)sizeof(msg) - 12; ++c) {
+            size_t n = static_cast<size_t>(snprintf(msg, sizeof(msg), "DPD2329-CPUFREQ: d%u vote=%u(%ukHz) post=", d, vote, selectedKhz));
+            for (unsigned c = 0; c < 8 && n < sizeof(msg) - 12; ++c) {
                 if (kDomains[d].cpuMask & (1u << c)) {
                     mmio_write32(reqMap->getVirtualAddress(), c * 4, vote);
-                    n += snprintf(msg + n, sizeof(msg) - n, "c%u:%u ", c,
-                                  mmio_read32(reqMap->getVirtualAddress(), c * 4));
+                    n += static_cast<size_t>(snprintf(msg + n, sizeof(msg) - n, "c%u:%u ", c,
+                                  mmio_read32(reqMap->getVirtualAddress(), c * 4)));
                 }
             }
             snprintf(msg + n, sizeof(msg) - n, "\n");
