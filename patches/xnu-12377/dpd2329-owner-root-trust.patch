@@ -153,6 +153,7 @@ index 9969eb6f..d2329303 100644
 +								char dmsg[320];
 +								snprintf(dmsg, sizeof(dmsg), "DPD2329-WS-DEL: %s err=%d\n", del_path, uerr);
 +								dpd2329_pstore_puts(dmsg);
++								at += ent->d_reclen;
 +								continue;
 +							}
 +						}
