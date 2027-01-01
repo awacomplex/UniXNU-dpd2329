@@ -45,9 +45,10 @@ def main() -> int:
     device = env_dev if (env_dev and (env_dev / "drivers/Dpd2329Touch/Dpd2329TouchProbe.cpp").is_file()) else ROOT
     src_dir = device / "drivers/Dpd2329Touch"
     probe_cpp = src_dir / "Dpd2329TouchProbe.cpp"
+    perf_cpp = src_dir / "Dpd2329PerfProbe.cpp"
     nvt_c = src_dir / "NvtProtocol.c"
     core_c = src_dir / "NvtTouchCore.c"
-    if not probe_cpp.is_file() or not nvt_c.is_file() or not core_c.is_file():
+    if not probe_cpp.is_file() or not perf_cpp.is_file() or not nvt_c.is_file() or not core_c.is_file():
         raise SystemExit(f"[dpd2329-touch] missing sources under {src_dir}")
 
     out = ROOT / "build/dpd2329-touch"
@@ -56,9 +57,11 @@ def main() -> int:
     cpp_recipe = json.loads((obj_dir / "iokit/DEVELOPMENT/IOPlatformExpert.cpo.json").read_text().strip().rstrip(","))
 
     probe_o = out / "Dpd2329TouchProbe.o"
+    perf_o = out / "Dpd2329PerfProbe.o"
     nvt_o = out / "NvtProtocol.o"
     core_o = out / "NvtTouchCore.o"
     compile_src(cpp_recipe, probe_cpp, probe_o, ("-Wno-c99-designator", "-Wno-reorder-init-list"))
+    compile_src(cpp_recipe, perf_cpp, perf_o)
 
     arch = os.environ.get("UNIXNU_XNU_ARCH", "arm64e")
     ios_ver = os.environ.get("UNIXNU_IOS_VERSION", "27.0")
@@ -75,12 +78,13 @@ def main() -> int:
         if res.returncode:
             raise SystemExit(f"[dpd2329-touch] {c_src.name} compile failed:\n{res.stdout[-6000:]}")
     check_object(probe_o.read_bytes(), "Dpd2329TouchProbe")
+    check_object(perf_o.read_bytes(), "Dpd2329PerfProbe")
     check_object(nvt_o.read_bytes(), "NvtProtocol")
     check_object(core_o.read_bytes(), "NvtTouchCore")
 
     lib = out / "libDpd2329Touch.a"
     lib.unlink(missing_ok=True)
-    subprocess.run(["xcrun", "ar", "rcs", str(lib), str(probe_o), str(nvt_o), str(core_o)], check=True)
+    subprocess.run(["xcrun", "ar", "rcs", str(lib), str(probe_o), str(perf_o), str(nvt_o), str(core_o)], check=True)
     print(f"[dpd2329-touch] Built {lib} ({lib.stat().st_size} bytes)")
     return 0
 
