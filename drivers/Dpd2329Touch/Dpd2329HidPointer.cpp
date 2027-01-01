@@ -180,10 +180,12 @@ class Dpd2329HidPointer : public IOHIDDevice {
                         uint16_t px = norm32k(rx, mx);
                         uint16_t py = norm32k(ry, my);
                         uint16_t ox = px, oy = py;
-                        switch (self->rot & 3u) {
+                        switch (self->rot & 7u) {
                         case 1: ox = py; oy = static_cast<uint16_t>(32767 - px); break;
                         case 2: ox = static_cast<uint16_t>(32767 - px); oy = static_cast<uint16_t>(32767 - py); break;
                         case 3: ox = static_cast<uint16_t>(32767 - py); oy = px; break;
+                        case 4: ox = py; oy = px; break;
+                        case 5: ox = static_cast<uint16_t>(32767 - py); oy = static_cast<uint16_t>(32767 - px); break;
                         default: break;
                         }
                         self->lastX = ox;

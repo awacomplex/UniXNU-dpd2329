@@ -477,7 +477,11 @@ static void touch_probe_thread(void *, wait_result_t) {
                                              cur[6], cur[7], cur[8], cur[9], cur[10], cur[11]);
                                     ts_log(msg);
                                 }
-                                // Decode standard Novatek 10-slot 6-byte coordinate packet.
+                                // Decode DPD2329 NT36532E 16-bit BE super-res 6-byte slots:
+                                //   b[0]: (id<<3)|status (1=down, 2=move, 0xff=up)
+                                //   b[1..2]: X (0..20640, 0.1 px portrait short edge)
+                                //   b[3..4]: Y (0..30960, 0.1 px portrait long edge)
+                                //   b[5]: area/width
                                 struct nvt_contact contacts[10];
                                 int nc = 0;
                                 for (int slot = 0; slot < 10; ++slot) {
@@ -486,16 +490,16 @@ static void touch_probe_thread(void *, wait_result_t) {
                                     if (p[0] != 0xffu && (st == 0x01u || st == 0x02u)) {
                                         contacts[nc].slot = slot;
                                         contacts[nc].tracking_id = (p[0] >> 3) - 1;
-                                        contacts[nc].x = (static_cast<int>(p[1]) << 4) | (p[3] >> 4);
-                                        contacts[nc].y = (static_cast<int>(p[2]) << 4) | (p[3] & 0x0fu);
+                                        contacts[nc].x = (static_cast<int>(p[1]) << 8) | p[2];
+                                        contacts[nc].y = (static_cast<int>(p[3]) << 8) | p[4];
                                         contacts[nc].peak = p[5];
-                                        contacts[nc].area = p[4];
+                                        contacts[nc].area = p[5];
                                         contacts[nc].weight = p[5];
                                         nc++;
                                     }
                                 }
-                                dpd2329_touch_max_x = 4096;
-                                dpd2329_touch_max_y = 4096;
+                                dpd2329_touch_max_x = 20640;
+                                dpd2329_touch_max_y = 30960;
                                 publish_contacts(contacts, nc);
                             }
                             if (++logTick >= 500u) {
