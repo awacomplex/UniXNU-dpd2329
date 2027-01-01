@@ -110,9 +110,10 @@ struct MtkSpiCtx {
     uint32_t timeouts;
 };
 
-static int mtk_spi_wait_done(MtkSpiCtx *ctx, uint32_t want_mask) {
-    for (unsigned i = 0; i < 200000; ++i) {
-        uint32_t st = rd32(ctx->spi, SPI_STATUS0_REG);
+static int mtk_spi_wait_done(MtkSpiCtx *ctx, uint32_t want_mask, size_t len, size_t off) {
+    uint32_t st = 0;
+    for (unsigned i = 0; i < 400000; ++i) {
+        st = rd32(ctx->spi, SPI_STATUS0_REG);
         if (st & want_mask) {
             return 0;
         }
@@ -121,14 +122,21 @@ static int mtk_spi_wait_done(MtkSpiCtx *ctx, uint32_t want_mask) {
         }
     }
     ctx->timeouts++;
+    if (ctx->timeouts <= 8) {
+        char tmsg[192];
+        snprintf(tmsg, sizeof(tmsg),
+                 "DPD2329-TS-TO: #%u len=%u off=%u want=0x%x st0=%08x st1=%08x cmd=%08x cfg1=%08x\n",
+                 ctx->timeouts, static_cast<unsigned>(len), static_cast<unsigned>(off), want_mask,
+                 st, rd32(ctx->spi, SPI_STATUS1_REG), rd32(ctx->spi, SPI_CMD_REG), rd32(ctx->spi, SPI_CFG1_REG));
+        ts_log(tmsg);
+    }
     return -1;
 }
 
 static void mtk_spi_hw_reset(MtkSpiCtx *ctx) {
-    uint32_t cmd = rd32(ctx->spi, SPI_CMD_REG);
-    wr32(ctx->spi, SPI_CMD_REG, cmd | SPI_CMD_RST);
+    wr32(ctx->spi, SPI_CMD_REG, SPI_CMD_RST);
     IODelay(5);
-    wr32(ctx->spi, SPI_CMD_REG, cmd & ~SPI_CMD_RST);
+    wr32(ctx->spi, SPI_CMD_REG, 0u);
     (void)rd32(ctx->spi, SPI_STATUS0_REG);
     (void)rd32(ctx->spi, SPI_STATUS1_REG);
 }
@@ -175,7 +183,7 @@ static int mtk_spi_xfer_cb(void *vctx, const uint8_t *tx, uint8_t *rx, size_t le
             wr32(ctx->spi, SPI_CMD_REG, cmd | SPI_CMD_RESUME);
         }
 
-        if (mtk_spi_wait_done(ctx, last ? 0x1u : 0x2u)) {
+        if (mtk_spi_wait_done(ctx, last ? 0x1u : 0x2u, len, off)) {
             mtk_spi_hw_reset(ctx);
             return -1;
         }
