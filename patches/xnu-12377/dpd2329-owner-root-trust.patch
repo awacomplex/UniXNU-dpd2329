@@ -40,7 +40,7 @@ diff --git a/bsd/kern/kern_exec.c b/bsd/kern/kern_exec.c
 index 9969eb6f..d2329303 100644
 --- a/bsd/kern/kern_exec.c
 +++ b/bsd/kern/kern_exec.c
-@@ -8187,6 +8187,544 @@ done:
+@@ -8187,6 +8187,560 @@ done:
  }
  #endif
  
@@ -85,12 +85,14 @@ index 9969eb6f..d2329303 100644
 +}
 +
 +static void
-+dpd2329_dump_ws_crash(vfs_context_t ctx)
++dpd2329_dump_ws_crash(proc_t p, user_addr_t scratch, vfs_context_t ctx)
 +{
 +	extern void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
 +	if (!&dpd2329_pstore_puts) {
 +		return;
 +	}
++	uint32_t clear_ips = 0;
++	PE_parse_boot_argn("dpd2329-clear-ws-ips", &clear_ips, sizeof(clear_ips));
 +	static const char *const dirs[] = {
 +		"/Library/Logs/DiagnosticReports",
 +		"/Library/Logs/DiagnosticReports/DiagnosticLogs",
@@ -140,6 +142,20 @@ index 9969eb6f..d2329303 100644
 +						char nm[128];
 +						memcpy(nm, ent->d_name, ent->d_namlen);
 +						nm[ent->d_namlen] = '\0';
++						if (clear_ips) {
++							char del_path[256];
++							int dlen = snprintf(del_path, sizeof(del_path), "%s/%s", dirs[d], nm);
++							if (dlen > 0 && dlen < (int)sizeof(del_path)) {
++								struct unlink_args ua = {.path = scratch + 0xc00};
++								int32_t urv = 0;
++								int uerr = copyout(del_path, ua.path, (size_t)dlen + 1);
++								if (!uerr) uerr = unlink(p, &ua, &urv);
++								char dmsg[320];
++								snprintf(dmsg, sizeof(dmsg), "DPD2329-WS-DEL: %s err=%d\n", del_path, uerr);
++								dpd2329_pstore_puts(dmsg);
++								continue;
++							}
++						}
 +						if (best_name[0] == '\0' || strcmp(nm, best_name) > 0) {
 +							strlcpy(best_dir, dirs[d], sizeof(best_dir));
 +							strlcpy(best_name, nm, sizeof(best_name));
@@ -572,7 +588,7 @@ index 9969eb6f..d2329303 100644
 +			printf("DPD2329-PREV-LAUNCHD-LOG none (err=%d)\n", lerr);
 +		}
 +	}
-+	dpd2329_dump_ws_crash(ctx);
++	dpd2329_dump_ws_crash(p, scratch, ctx);
 +	/* Optional GOP linear framebuffer display (gated by offline-legacy-register=1). */
 +	{
 +		extern void dpd2329_legacy_display_start(void) __attribute__((weak_import));
