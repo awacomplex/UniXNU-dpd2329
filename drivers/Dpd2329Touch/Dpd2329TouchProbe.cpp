@@ -70,6 +70,8 @@ constexpr uint32_t SPI_CMD_RST = 1u << 2;
 constexpr uint32_t SPI_CMD_PAUSE_EN = 1u << 4;
 constexpr uint32_t SPI_CMD_TXMSBF = 1u << 12;
 constexpr uint32_t SPI_CMD_RXMSBF = 1u << 13;
+constexpr uint32_t SPI_CMD_FINISH_IE = 1u << 16;
+constexpr uint32_t SPI_CMD_PAUSE_IE = 1u << 17;
 constexpr uint32_t SPI_CMD_IPM_TICKDLY_SHIFT = 22;
 
 constexpr size_t kFifoBytes = 32;
@@ -108,14 +110,26 @@ struct MtkSpiCtx {
     uintptr_t spi;
     uint32_t sck_ticks;
     uint32_t timeouts;
+    uint32_t idle_fallbacks;
 };
 
 static int mtk_spi_wait_done(MtkSpiCtx *ctx, uint32_t want_mask, size_t len, size_t off) {
-    uint32_t st = 0;
+    uint32_t st = 0, st1 = 0, cmd = 0;
+    unsigned idle_streak = 0;
     for (unsigned i = 0; i < 400000; ++i) {
         st = rd32(ctx->spi, SPI_STATUS0_REG);
         if (st & want_mask) {
             return 0;
+        }
+        st1 = rd32(ctx->spi, SPI_STATUS1_REG);
+        cmd = rd32(ctx->spi, SPI_CMD_REG);
+        if ((st1 & 1u) && !(cmd & (SPI_CMD_ACT | SPI_CMD_RESUME))) {
+            if (++idle_streak >= 64u) {
+                ctx->idle_fallbacks++;
+                return 0;
+            }
+        } else {
+            idle_streak = 0;
         }
         if ((i & 0x3ffu) == 0x3ffu) {
             IODelay(1);
@@ -127,7 +141,7 @@ static int mtk_spi_wait_done(MtkSpiCtx *ctx, uint32_t want_mask, size_t len, siz
         snprintf(tmsg, sizeof(tmsg),
                  "DPD2329-TS-TO: #%u len=%u off=%u want=0x%x st0=%08x st1=%08x cmd=%08x cfg1=%08x\n",
                  ctx->timeouts, static_cast<unsigned>(len), static_cast<unsigned>(off), want_mask,
-                 st, rd32(ctx->spi, SPI_STATUS1_REG), rd32(ctx->spi, SPI_CMD_REG), rd32(ctx->spi, SPI_CFG1_REG));
+                 st, st1, cmd, rd32(ctx->spi, SPI_CFG1_REG));
         ts_log(tmsg);
     }
     return -1;
@@ -153,7 +167,9 @@ static int mtk_spi_xfer_cb(void *vctx, const uint8_t *tx, uint8_t *rx, size_t le
     wr32(ctx->spi, SPI_PAD_SEL_REG, 1u);
     wr32(ctx->spi, SPI_CFG3_IPM_REG, 0u);
 
-    const uint32_t base_cmd = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | (2u << SPI_CMD_IPM_TICKDLY_SHIFT);
+    const uint32_t base_cmd = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF
+                            | SPI_CMD_FINISH_IE | SPI_CMD_PAUSE_IE
+                            | (2u << SPI_CMD_IPM_TICKDLY_SHIFT);
     size_t off = 0;
     bool first = true;
 
@@ -337,7 +353,7 @@ static void touch_probe_thread(void *, wait_result_t) {
 
     uint32_t sck = 64u;
     PE_parse_boot_argn("dpd2329-touch-sck", &sck, sizeof(sck));
-    MtkSpiCtx ctx = {spi, sck, 0};
+    MtkSpiCtx ctx = {spi, sck, 0, 0};
     mtk_spi_hw_reset(&ctx);
 
     uint8_t *scratch = reinterpret_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));
@@ -393,13 +409,13 @@ static void touch_probe_thread(void *, wait_result_t) {
             if (prc == 0) {
                 int drc = nvt_download_firmware(&chip, &fw);
                 snprintf(msg, sizeof(msg),
-                         "DPD2329-TS-DL: rc=%d att=%u stg=%u polls=%u wait=0x%02x rst=%02x%02x%02x%02x%02x crc_v=%d crc_f=0x%02x sram_v=%d ok=%u%u%u bad=%u/%u to=%u\n",
+                         "DPD2329-TS-DL: rc=%d att=%u stg=%u polls=%u wait=0x%02x rst=%02x%02x%02x%02x%02x crc_v=%d crc_f=0x%02x sram_v=%d ok=%u%u%u bad=%u/%u to=%u fb=%u\n",
                          drc, chip.dl_attempt, chip.dl_stage, chip.dl_polls, chip.dl_wait_value,
                          chip.dl_reset_state[0], chip.dl_reset_state[1], chip.dl_reset_state[2],
                          chip.dl_reset_state[3], chip.dl_reset_state[4],
                          chip.crc_valid, chip.crc_flags,
                          chip.sram_valid, chip.sram_ok[0], chip.sram_ok[1], chip.sram_ok[2],
-                         chip.sram_bad[0], chip.sram_bad[1], ctx.timeouts);
+                         chip.sram_bad[0], chip.sram_bad[1], ctx.timeouts, ctx.idle_fallbacks);
                 ts_log(msg);
 
                 if (drc == 0) {
