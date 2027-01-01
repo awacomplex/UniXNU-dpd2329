@@ -21,7 +21,7 @@ extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
 namespace {
 
 constexpr uint64_t kMaliPa = 0x13000000ULL;
-constexpr uint32_t kMaliSize = 0x48000u;
+constexpr uint32_t kMaliSize = 0x100000u; // covers CSF_DOORBELL(0..7) at 0x80000..0x100000
 
 // panthor_regs.h (Linux v6.12)
 constexpr uint32_t kRegGpuId          = 0x000;
@@ -541,14 +541,15 @@ extern "C" void dpd2329_gpu_csf_boot(void) {
              rd32(mv, kRegMcuStatus));
     csf_log(msg);
 
-    // Dump CSG0 control iface right after GLB control (0x20)
-    if (glbGNum > 0 && 0x20u + 0x20u <= sharedSec.size) {
-        const uint8_t *c0 = sharedSec.va + 0x20u;
+    // Dump CSG0 control iface at CSF_GROUP_CONTROL_OFFSET (0x1000) per panthor_fw.c
+    if (glbGNum > 0 && 0x1000u + 0x1cu <= sharedSec.size) {
+        const uint8_t *c0 = sharedSec.va + 0x1000u;
         dcache_civac(c0, 32u);
         snprintf(msg, sizeof(msg),
-                 "DPD2329-CSF: CSG0 feat=%08x in=%08x out=%08x csi=%u stride=0x%x\n",
+                 "DPD2329-CSF: CSG0 feat=%08x in=%08x out=%08x susp=0x%x/0x%x csi=%u stride=0x%x\n",
                  u32le(c0 + 0x00), u32le(c0 + 0x04), u32le(c0 + 0x08),
-                 u32le(c0 + 0x0c), u32le(c0 + 0x10));
+                 u32le(c0 + 0x0c), u32le(c0 + 0x10),
+                 u32le(c0 + 0x14), u32le(c0 + 0x18));
         csf_log(msg);
     }
 
