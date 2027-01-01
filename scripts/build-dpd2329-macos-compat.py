@@ -228,6 +228,71 @@ def main() -> int:
     objs += [eth_late, *emit_bindings("eth", {n: eth_bindings[n] for n in eth_used})]
     print(f"[dpd2329-compat] Dpd2329Ethernet: {len(eth_used)} bindings, {len(eth_slots)} slots PAC-verified")
 
+    # 3. Absolute Mouse pointer (Dpd2329HidPointer, IOHIDDevice) for macOS 27.3 Stage 2B
+    hid_abi_path = device / f"scripts/hid-device-{build}.json"
+    hid_src = device / "drivers/Dpd2329Touch/Dpd2329HidPointer.cpp"
+    if hid_abi_path.is_file() and hid_src.is_file():
+        hid_abi = json.loads(hid_abi_path.read_text())
+        require(hid_abi["kernelcache_sha256"] == aes_abi["kernelcache_sha256"], "HID fixture mismatch")
+        hid_repo = ROOT / "refer/IOHIDFamily"
+        if not (hid_repo / "IOHIDFamily/IOHIDDevice.h").is_file():
+            hid_repo = ROOT / ".cache/IOHIDFamily-2238.120.5"
+            if not (hid_repo / "IOHIDFamily/IOHIDDevice.h").is_file():
+                subprocess.run(["git", "clone", "-q", "--depth", "1", "--branch", "IOHIDFamily-2238.120.5",
+                                "https://github.com/apple-oss-distributions/IOHIDFamily.git", str(hid_repo)], check=True)
+        hid_inc = out / "include/IOKit/hid"
+        hidsys_inc = out / "include/IOKit/hidsystem"
+        hid_inc.mkdir(parents=True, exist_ok=True)
+        hidsys_inc.mkdir(parents=True, exist_ok=True)
+        for h in sorted((hid_repo / "IOHIDFamily").glob("*.h")):
+            (hid_inc / h.name).write_bytes(h.read_bytes())
+        if (hid_repo / "IOHIDSystem/IOKit/hidsystem").is_dir():
+            for h in sorted((hid_repo / "IOHIDSystem/IOKit/hidsystem").glob("*.h")):
+                (hidsys_inc / h.name).write_bytes(h.read_bytes())
+        osx_h = out / "macos-hid-target.h"
+        osx_h.write_text(
+            "/* Generated: macOS IOHIDFamily ABI on iOS-triple arm64e kernel. */\n"
+            "#include <TargetConditionals.h>\n"
+            "#undef TARGET_OS_OSX\n"
+            "#define TARGET_OS_OSX 1\n"
+        )
+        hid_obj = out / "Dpd2329HidPointer.o"
+        compile_cpp(
+            hid_src, hid_obj,
+            ("-include", str(osx_h), "-I", str(out / "include"),
+             "-idirafter", f"{macsdk}/System/Library/Frameworks/Kernel.framework/Headers",
+             f'-DDPD2329_HID_DEVICE_SIZE={hid_abi["instance_size"]}'),
+        )
+        hid_raw = hid_obj.read_bytes()
+        check_object(hid_raw, "Dpd2329HidPointer")
+        hid_found = object_symbols(hid_raw)
+        hid_pure = int(hid_abi["pure_target"], 16)
+        hid_bindings = {n: int(v, 16) + slide for n, v in hid_abi["bindings"].items()}
+        hid_family = ("11IOHIDDevice",)
+        hid_slots = [(int(t, 16), int(d, 16)) for t, d in hid_abi["slots"]]
+        hid_entries = object_vtable(hid_raw, hid_found, "__ZTV17Dpd2329HidPointer", len(hid_slots) + 1)
+        require(all(hid_entries[:len(hid_slots)]) and not hid_entries[len(hid_slots)], "exact Dpd2329HidPointer vtable")
+        hid_own = ("__ZN17Dpd2329HidPointer", "__ZNK17Dpd2329HidPointer")
+        hid_base = hid_abi.get("base_slots", base_slots)
+        for i, (name, word) in enumerate(hid_entries[:len(hid_slots)]):
+            require((word >> 63) and ((word >> 48) & 1) and ((word >> 49) & 3) == 0 and ((word >> 32) & 0xffff) == hid_slots[i][1],
+                    f"Dpd2329HidPointer slot {i} ({name}) bad PAC diversity")
+            if name.startswith(hid_own):
+                continue
+            elif any(c in name for c in hid_family):
+                require(hid_slots[i][0] != hid_pure, f"Dpd2329HidPointer slot {i} unresolved abstract")
+                require(hid_bindings.setdefault(name, hid_slots[i][0] + slide) == hid_slots[i][0] + slide,
+                        f"Dpd2329HidPointer slot {i} ({name}) conflicting addr")
+            else:
+                require(i < hid_base, f"Dpd2329HidPointer slot {i} ({name}) unexpected non-base inherit")
+        hid_used = {n for n, _, k in hid_found if k == 1 and any(c in n for c in hid_family)}
+        hid_used |= {e[0] for e in hid_entries[:len(hid_slots)] if not e[0].startswith(hid_own) and any(c in e[0] for c in hid_family)}
+        require(not (hid_used - set(hid_bindings)), f"unbound HID imports: {sorted(hid_used - set(hid_bindings))}")
+        hid_late = out / "Dpd2329HidPointer.late.o"
+        run([objcopy, "--remove-section=__DATA,__mod_init_func", "--globalize-symbol=__GLOBAL__sub_I_Dpd2329HidPointer.cpp", hid_obj, hid_late])
+        objs += [hid_late, *emit_bindings("hid", {n: hid_bindings[n] for n in hid_used})]
+        print(f"[dpd2329-compat] Dpd2329HidPointer: {len(hid_used)} bindings, {len(hid_slots)} slots PAC-verified")
+
     lib = out / "libDpd2329MacosCompat.a"
     lib.unlink(missing_ok=True)
     run(["xcrun", "ar", "rcs", lib, *objs])

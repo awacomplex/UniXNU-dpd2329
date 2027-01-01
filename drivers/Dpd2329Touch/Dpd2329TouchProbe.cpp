@@ -477,6 +477,26 @@ static void touch_probe_thread(void *, wait_result_t) {
                                              cur[6], cur[7], cur[8], cur[9], cur[10], cur[11]);
                                     ts_log(msg);
                                 }
+                                // Decode standard Novatek 10-slot 6-byte coordinate packet.
+                                struct nvt_contact contacts[10];
+                                int nc = 0;
+                                for (int slot = 0; slot < 10; ++slot) {
+                                    const uint8_t *p = cur + slot * 6;
+                                    const uint8_t st = p[0] & 0x07u;
+                                    if (p[0] != 0xffu && (st == 0x01u || st == 0x02u)) {
+                                        contacts[nc].slot = slot;
+                                        contacts[nc].tracking_id = (p[0] >> 3) - 1;
+                                        contacts[nc].x = (static_cast<int>(p[1]) << 4) | (p[3] >> 4);
+                                        contacts[nc].y = (static_cast<int>(p[2]) << 4) | (p[3] & 0x0fu);
+                                        contacts[nc].peak = p[5];
+                                        contacts[nc].area = p[4];
+                                        contacts[nc].weight = p[5];
+                                        nc++;
+                                    }
+                                }
+                                dpd2329_touch_max_x = 4096;
+                                dpd2329_touch_max_y = 4096;
+                                publish_contacts(contacts, nc);
                             }
                             if (++logTick >= 500u) {
                                 logTick = 0;
