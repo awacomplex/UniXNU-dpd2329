@@ -1,31 +1,49 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 //
-// Stage 2A unattended probe for vivo Pad3 Pro (DPD2329 / MT6989 / NT36532E):
+// Stage 2A full driver probe for vivo Pad3 Pro (DPD2329 / MT6989 / NT36532E):
 //   - spi6@11016000 (mediatek,mt6989-spi, IPM/enhance_timing variant, pad-select=1, tickdly=2)
 //   - pericfg_ao@11036000 (CLK_PERI_SPI6 = peraop_spi6_b)
 //   - gpio@10005000 (GPIO 231..234 mode 2 = SPI6_CLK/CSB/MO/MI, GPIO 4 mode 0 = EINT4)
-//   - Novatek NT36532E (nvt_trimid=FFFFFF326503, 40x60 THP, no_flash=1)
+//   - Novatek NT36532E-cascade (id=0e0004326503, 40x60 THP, no_flash=1)
 //
-// Boot-args (all default 0 / safe read-only):
+// Boot-args:
 //   dpd2329-touch=1           dump GPIO, pericfg_ao, and spi6 registers to pstore
-//   dpd2329-touch-id=1        configure spi6 FIFO mode 0 and run nvt_identify()
 //   dpd2329-touch-pinmux=1    set GPIO 231..234 -> mode 2 before spi6 probe
-//   dpd2329-touch-cg-off=N    pericfg_ao CG_CLR offset to write (requires cg-bit)
+//   dpd2329-touch-id=1        configure spi6 FIFO mode 0 and run nvt_identify()
+//   dpd2329-touch-fw=1        load /chosen/nvt-fw, download FW, start scanning
+//   dpd2329-touch-poll=1      poll THP frames & run NvtTouchCore after FW boot
+//   dpd2329-touch-evbuf=ADDR  optional override for event_buf (e.g. 0x125800)
+//   dpd2329-touch-sck=N       SPI_CFG2 SCK half-period ticks (default 64; 16=~3MHz)
+//   dpd2329-touch-cg-off=N    optional pericfg_ao CG_CLR offset (requires cg-bit)
 //   dpd2329-touch-cg-bit=B    bit index (0..31) to clear in pericfg_ao CG_CLR
-//   dpd2329-touch-sck=N       SPI_CFG2 SCK half-period ticks (default 64)
 
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOMemoryDescriptor.h>
+#include <IOKit/IORegistryEntry.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <libkern/c++/OSData.h>
 #include <libkern/libkern.h>
 #include <pexpert/pexpert.h>
 #include <stdint.h>
 
 extern "C" {
 #include "NvtProtocol.h"
+#include "NvtTouchCore.h"
 extern void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
+
+// Shared seqlock state for Stage 2B IOHIDDevice consumer.
+volatile uint32_t dpd2329_touch_seq = 0;
+volatile uint32_t dpd2329_touch_count = 0;
+volatile uint32_t dpd2329_touch_frames = 0;
+volatile uint32_t dpd2329_touch_valid = 0;
+volatile int dpd2329_touch_xs[12] = {};
+volatile int dpd2329_touch_ys[12] = {};
+volatile int dpd2329_touch_ids[12] = {};
+volatile int dpd2329_touch_max_x = 30960;
+volatile int dpd2329_touch_max_y = 20640;
 }
 
 namespace {
@@ -35,7 +53,6 @@ constexpr uint64_t kPeriAoBase = 0x11036000ULL;
 constexpr uint64_t kGpioBase = 0x10005000ULL;
 constexpr uint64_t kMmioWindow = 0x1000ULL;
 
-// MediaTek spi-mt65xx.c register offsets
 constexpr uint32_t SPI_CFG0_REG = 0x0000;
 constexpr uint32_t SPI_CFG1_REG = 0x0004;
 constexpr uint32_t SPI_TX_DATA_REG = 0x0010;
@@ -57,10 +74,9 @@ constexpr uint32_t SPI_CMD_IPM_TICKDLY_SHIFT = 22;
 
 constexpr size_t kFifoBytes = 32;
 
-// MT6989 GPIO mode registers: 8 pins/reg, 4 bits/pin, SET=+4, CLR=+8
-constexpr uint32_t GPIO_MODE0_REG = 0x0300;   // GPIO 0..7 (GPIO 4 = bits 19:16)
-constexpr uint32_t GPIO_MODE28_REG = 0x04c0;  // GPIO 224..231 (GPIO 231 = bits 31:28)
-constexpr uint32_t GPIO_MODE29_REG = 0x04d0;  // GPIO 232..239 (GPIO 232..234 = bits 11:0)
+constexpr uint32_t GPIO_MODE0_REG = 0x0300;
+constexpr uint32_t GPIO_MODE28_REG = 0x04c0;
+constexpr uint32_t GPIO_MODE29_REG = 0x04d0;
 constexpr uint32_t GPIO_DIR0_REG = 0x0000;
 constexpr uint32_t GPIO_DIN0_REG = 0x0200;
 
@@ -95,7 +111,7 @@ struct MtkSpiCtx {
 };
 
 static int mtk_spi_wait_done(MtkSpiCtx *ctx, uint32_t want_mask) {
-    for (unsigned i = 0; i < 100000; ++i) {
+    for (unsigned i = 0; i < 200000; ++i) {
         uint32_t st = rd32(ctx->spi, SPI_STATUS0_REG);
         if (st & want_mask) {
             return 0;
@@ -123,14 +139,12 @@ static int mtk_spi_xfer_cb(void *vctx, const uint8_t *tx, uint8_t *rx, size_t le
         return -1;
     }
 
-    // Configure SPI6: mode 0, MSB first, FIFO (no DMA), pad-select=1, tickdly=2
     const uint32_t sck = ctx->sck_ticks ? ctx->sck_ticks : 64u;
-    wr32(ctx->spi, SPI_CFG0_REG, (2u << 16) | 2u);            // cs_setup=2, cs_hold=2
-    wr32(ctx->spi, SPI_CFG2_REG, (sck << 16) | sck);          // sck_low, sck_high
+    wr32(ctx->spi, SPI_CFG0_REG, (2u << 16) | 2u);
+    wr32(ctx->spi, SPI_CFG2_REG, (sck << 16) | sck);
     wr32(ctx->spi, SPI_PAD_SEL_REG, 1u);
-    wr32(ctx->spi, SPI_CFG3_IPM_REG, 0u);                     // full-duplex
+    wr32(ctx->spi, SPI_CFG3_IPM_REG, 0u);
 
-    // Base command: mode 0 (CPOL=0, CPHA=0), MSB first, tickdly=2, no DMA/IRQs
     const uint32_t base_cmd = SPI_CMD_TXMSBF | SPI_CMD_RXMSBF | (2u << SPI_CMD_IPM_TICKDLY_SHIFT);
     size_t off = 0;
     bool first = true;
@@ -138,32 +152,22 @@ static int mtk_spi_xfer_cb(void *vctx, const uint8_t *tx, uint8_t *rx, size_t le
     while (off < len) {
         const size_t chunk = (len - off > kFifoBytes) ? kFifoBytes : (len - off);
         const bool last = (off + chunk == len);
-        const uint32_t cfg1 = (1u & 0xffu)                       // cs_idle=1
-                            | (0u << 8)                          // packet_loop=0 (1 loop)
-                            | (static_cast<uint32_t>(chunk - 1) << 16);
+        const uint32_t cfg1 = 1u | (static_cast<uint32_t>(chunk - 1) << 16);
         wr32(ctx->spi, SPI_CFG1_REG, cfg1);
 
-        // Load TX FIFO in 32-bit little-endian words (matching spi-mt65xx FIFO mode)
         size_t full_words = chunk / 4;
         for (size_t w = 0; w < full_words; ++w) {
             uint32_t val = 0;
-            if (tx) {
-                memcpy(&val, tx + off + w * 4, 4);
-            }
+            if (tx) memcpy(&val, tx + off + w * 4, 4);
             wr32(ctx->spi, SPI_TX_DATA_REG, val);
         }
         if (chunk % 4) {
             uint32_t val = 0;
-            if (tx) {
-                memcpy(&val, tx + off + full_words * 4, chunk % 4);
-            }
+            if (tx) memcpy(&val, tx + off + full_words * 4, chunk % 4);
             wr32(ctx->spi, SPI_TX_DATA_REG, val);
         }
 
-        uint32_t cmd = base_cmd;
-        if (!last) {
-            cmd |= SPI_CMD_PAUSE_EN;
-        }
+        uint32_t cmd = base_cmd | (last ? 0u : SPI_CMD_PAUSE_EN);
         if (first) {
             wr32(ctx->spi, SPI_CMD_REG, cmd | SPI_CMD_ACT);
             first = false;
@@ -171,7 +175,6 @@ static int mtk_spi_xfer_cb(void *vctx, const uint8_t *tx, uint8_t *rx, size_t le
             wr32(ctx->spi, SPI_CMD_REG, cmd | SPI_CMD_RESUME);
         }
 
-        // bit 0 = finish (last chunk), bit 1 = pause (intermediate chunk)
         if (mtk_spi_wait_done(ctx, last ? 0x1u : 0x2u)) {
             mtk_spi_hw_reset(ctx);
             return -1;
@@ -197,8 +200,46 @@ static int mtk_spi_xfer_cb(void *vctx, const uint8_t *tx, uint8_t *rx, size_t le
     return 0;
 }
 
+static bool load_chosen_fw(const uint8_t **out_data, size_t *out_size) {
+    *out_data = nullptr;
+    *out_size = 0;
+    IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
+    if (!chosen) {
+        return false;
+    }
+    OSData *fw = OSDynamicCast(OSData, chosen->getProperty("nvt-fw"));
+    if (fw && fw->getLength() >= 0x40) {
+        const uint32_t len = fw->getLength();
+        uint8_t *copy = reinterpret_cast<uint8_t *>(IOMalloc(len));
+        if (copy) {
+            memcpy(copy, fw->getBytesNoCopy(), len);
+            *out_data = copy;
+            *out_size = len;
+            chosen->release();
+            return true;
+        }
+    }
+    chosen->release();
+    return false;
+}
+
+static void publish_contacts(const struct nvt_contact *contacts, int count) {
+    const uint32_t s = dpd2329_touch_seq;
+    dpd2329_touch_seq = s + 1;
+    __asm__ volatile("dmb ishst" ::: "memory");
+    if (count < 0) count = 0;
+    if (count > 12) count = 12;
+    dpd2329_touch_count = static_cast<uint32_t>(count);
+    for (int i = 0; i < count; ++i) {
+        dpd2329_touch_ids[i] = contacts[i].tracking_id;
+        dpd2329_touch_xs[i] = contacts[i].x;
+        dpd2329_touch_ys[i] = contacts[i].y;
+    }
+    __asm__ volatile("dmb ishst" ::: "memory");
+    dpd2329_touch_seq = s + 2;
+}
+
 static void touch_probe_thread(void *, wait_result_t) {
-    // Wait briefly so display & early boot settle cleanly.
     IOSleep(2000);
 
     IODeviceMemory *mSpi = IODeviceMemory::withRange(kSpi6Base, kMmioWindow);
@@ -233,10 +274,8 @@ static void touch_probe_thread(void *, wait_result_t) {
     char msg[320];
     snprintf(msg, sizeof(msg),
              "DPD2329-TS-GPIO: m0=%08x m28=%08x m29=%08x dir0=%08x din0=%08x (g4=%u g231=%u g232=%u g233=%u g234=%u)\n",
-             rd32(gpio, GPIO_MODE0_REG),
-             rd32(gpio, GPIO_MODE28_REG),
-             rd32(gpio, GPIO_MODE29_REG),
-             rd32(gpio, GPIO_DIR0_REG),
+             rd32(gpio, GPIO_MODE0_REG), rd32(gpio, GPIO_MODE28_REG),
+             rd32(gpio, GPIO_MODE29_REG), rd32(gpio, GPIO_DIR0_REG),
              rd32(gpio, GPIO_DIN0_REG),
              (rd32(gpio, GPIO_MODE0_REG) >> 16) & 0xfu,
              (rd32(gpio, GPIO_MODE28_REG) >> 28) & 0xfu,
@@ -246,25 +285,12 @@ static void touch_probe_thread(void *, wait_result_t) {
     ts_log(msg);
 
     snprintf(msg, sizeof(msg),
-             "DPD2329-TS-PERI: 00=%08x 04=%08x 08=%08x 0c=%08x 10=%08x 14=%08x 18=%08x 1c=%08x\n",
-             rd32(peri, 0x00), rd32(peri, 0x04), rd32(peri, 0x08), rd32(peri, 0x0c),
-             rd32(peri, 0x10), rd32(peri, 0x14), rd32(peri, 0x18), rd32(peri, 0x1c));
-    ts_log(msg);
-
-    snprintf(msg, sizeof(msg),
-             "DPD2329-TS-PERI2: 20=%08x 24=%08x 28=%08x 2c=%08x 30=%08x 34=%08x 38=%08x 3c=%08x\n",
-             rd32(peri, 0x20), rd32(peri, 0x24), rd32(peri, 0x28), rd32(peri, 0x2c),
-             rd32(peri, 0x30), rd32(peri, 0x34), rd32(peri, 0x38), rd32(peri, 0x3c));
-    ts_log(msg);
-
-    snprintf(msg, sizeof(msg),
              "DPD2329-TS-SPI: cfg0=%08x cfg1=%08x cfg2=%08x cfg3=%08x cmd=%08x st0=%08x st1=%08x pad=%08x\n",
              rd32(spi, SPI_CFG0_REG), rd32(spi, SPI_CFG1_REG), rd32(spi, SPI_CFG2_REG),
              rd32(spi, SPI_CFG3_IPM_REG), rd32(spi, SPI_CMD_REG), rd32(spi, SPI_STATUS0_REG),
              rd32(spi, SPI_STATUS1_REG), rd32(spi, SPI_PAD_SEL_REG));
     ts_log(msg);
 
-    // Optional pinmux setup (GPIO 231..234 -> mode 2).
     uint32_t doPinmux = 0;
     PE_parse_boot_argn("dpd2329-touch-pinmux", &doPinmux, sizeof(doPinmux));
     if (doPinmux == 1u) {
@@ -278,23 +304,23 @@ static void touch_probe_thread(void *, wait_result_t) {
         ts_log(msg);
     }
 
-    // Optional pericfg_ao clock gate clear (only when explicitly requested by boot-arg).
     uint32_t cgOff = 0, cgBit = 32;
     if (PE_parse_boot_argn("dpd2329-touch-cg-off", &cgOff, sizeof(cgOff)) &&
         PE_parse_boot_argn("dpd2329-touch-cg-bit", &cgBit, sizeof(cgBit)) &&
         cgOff < 0x100u && (cgOff & 3u) == 0 && cgBit < 32u) {
         wr32(peri, cgOff, 1u << cgBit);
         snprintf(msg, sizeof(msg),
-                 "DPD2329-TS-CG: wrote off=0x%x bit=%u -> peri[0x10..1c]=%08x %08x %08x %08x\n",
-                 cgOff, cgBit,
-                 rd32(peri, 0x10), rd32(peri, 0x14), rd32(peri, 0x18), rd32(peri, 0x1c));
+                 "DPD2329-TS-CG: wrote off=0x%x bit=%u -> peri[0x10..20]=%08x %08x\n",
+                 cgOff, cgBit, rd32(peri, 0x10), rd32(peri, 0x20));
         ts_log(msg);
     }
 
-    uint32_t doId = 0;
+    uint32_t doId = 0, doFw = 0, doPoll = 0;
     PE_parse_boot_argn("dpd2329-touch-id", &doId, sizeof(doId));
+    PE_parse_boot_argn("dpd2329-touch-fw", &doFw, sizeof(doFw));
+    PE_parse_boot_argn("dpd2329-touch-poll", &doPoll, sizeof(doPoll));
+    if (doFw == 1u || doPoll == 1u) doId = 1u;
     if (doId != 1u) {
-        ts_log("DPD2329-TS: read-only probe done (pass dpd2329-touch-id=1 to run nvt_identify)\n");
         spiMap->release();
         periMap->release();
         gpioMap->release();
@@ -325,13 +351,126 @@ static void touch_probe_thread(void *, wait_result_t) {
     chip.scratch = scratch;
     chip.rxbuf = rxbuf;
 
-    const int rc = nvt_identify(&chip);
+    const int id_rc = nvt_identify(&chip);
+    struct nvt_map customMap;
+    uint32_t evbufOverride = 0;
+    if (id_rc == 0 && chip.map && PE_parse_boot_argn("dpd2329-touch-evbuf", &evbufOverride, sizeof(evbufOverride)) && evbufOverride != 0) {
+        customMap = *chip.map;
+        customMap.event_buf = evbufOverride;
+        chip.map = &customMap;
+    }
     snprintf(msg, sizeof(msg),
-             "DPD2329-TS-ID: rc=%d id=%02x%02x%02x%02x%02x%02x casc=%d map=%s to=%u sck=%u\n",
-             rc,
+             "DPD2329-TS-ID: rc=%d id=%02x%02x%02x%02x%02x%02x casc=%d map=%s ev=0x%x to=%u sck=%u\n",
+             id_rc,
              chip.id[0], chip.id[1], chip.id[2], chip.id[3], chip.id[4], chip.id[5],
-             chip.cascade, chip.map ? chip.map->name : "-", ctx.timeouts, sck);
+             chip.cascade, chip.map ? chip.map->name : "-",
+             chip.map ? chip.map->event_buf : 0u, ctx.timeouts, sck);
     ts_log(msg);
+
+    if (id_rc == 0 && doFw == 1u) {
+        const uint8_t *fwData = nullptr;
+        size_t fwSize = 0;
+        if (!load_chosen_fw(&fwData, &fwSize)) {
+            ts_log("DPD2329-TS-FW: /chosen/nvt-fw missing!\n");
+        } else {
+            struct nvt_fw fw;
+            int prc = nvt_fw_parse(&fw, fwData, fwSize);
+            snprintf(msg, sizeof(msg),
+                     "DPD2329-TS-FW: rc=%d len=%u parts=%u casc2=%d ilm=0x%x/0x%x dlm=0x%x/0x%x\n",
+                     prc, static_cast<unsigned>(fwSize), fw.count, fw.cascade_2nd_header,
+                     fw.part[0].sram_addr, fw.part[0].size,
+                     fw.part[1].sram_addr, fw.part[1].size);
+            ts_log(msg);
+
+            if (prc == 0) {
+                int drc = nvt_download_firmware(&chip, &fw);
+                snprintf(msg, sizeof(msg),
+                         "DPD2329-TS-DL: rc=%d att=%u stg=%u polls=%u wait=0x%02x rst=%02x%02x%02x%02x%02x crc_v=%d crc_f=0x%02x sram_v=%d ok=%u%u%u bad=%u/%u to=%u\n",
+                         drc, chip.dl_attempt, chip.dl_stage, chip.dl_polls, chip.dl_wait_value,
+                         chip.dl_reset_state[0], chip.dl_reset_state[1], chip.dl_reset_state[2],
+                         chip.dl_reset_state[3], chip.dl_reset_state[4],
+                         chip.crc_valid, chip.crc_flags,
+                         chip.sram_valid, chip.sram_ok[0], chip.sram_ok[1], chip.sram_ok[2],
+                         chip.sram_bad[0], chip.sram_bad[1], ctx.timeouts);
+                ts_log(msg);
+
+                if (drc == 0) {
+                    struct nvt_fw_info info;
+                    int irc = nvt_start_scanning(&chip, &info);
+                    snprintf(msg, sizeof(msg),
+                             "DPD2329-TS-INFO: rc=%d ver=0x%02x type=0x%02x x=%u y=%u abs=%ux%u pid=0x%04x def=%d\n",
+                             irc, info.fw_ver, info.fw_type, info.x_num, info.y_num,
+                             info.abs_x_max, info.abs_y_max, info.pid, info.defaulted);
+                    ts_log(msg);
+
+                    if (doPoll == 1u) {
+                        uint8_t *frame = reinterpret_cast<uint8_t *>(IOMalloc(NVT_THP_FRAME_LEN + 16));
+                        int16_t *matrix = reinterpret_cast<int16_t *>(IOMalloc(NVT_NODES * sizeof(int16_t)));
+                        struct nvt_touch_core *core = reinterpret_cast<struct nvt_touch_core *>(IOMalloc(sizeof(struct nvt_touch_core)));
+                        if (frame && matrix && core) {
+                            nvt_touch_reset(core);
+                            uint32_t polls = 0, good = 0, bad = 0, logTick = 0;
+                            int lastCnt = 0, lastX = 0, lastY = 0, fMin = 0, fMax = 0;
+                            unsigned lastCntr = 0, lastType = 0;
+                            uint8_t hdr[NVT_THP_PEEK_LEN];
+                            while (true) {
+                                IOSleep(10);
+                                polls++;
+                                int hrc = nvt_peek_frame_header(&chip, hdr);
+                                if (hrc == 0 && nvt_peek_valid(hdr)) {
+                                    unsigned cntr = nvt_peek_counter(hdr);
+                                    if (cntr != lastCntr || good == 0) {
+                                        lastCntr = cntr;
+                                        lastType = nvt_peek_type(hdr);
+                                        if (nvt_read_frame(&chip, frame) == 0 && nvt_frame_header_valid(frame)) {
+                                            nvt_frame_matrix(frame, matrix);
+                                            fMin = matrix[0];
+                                            fMax = matrix[0];
+                                            for (int i = 1; i < NVT_NODES; ++i) {
+                                                if (matrix[i] < fMin) fMin = matrix[i];
+                                                if (matrix[i] > fMax) fMax = matrix[i];
+                                            }
+                                            struct nvt_contact contacts[NVT_SLOTS];
+                                            int nc = nvt_touch_process(core, matrix, nvt_frame_type(frame), contacts, NVT_SLOTS);
+                                            good++;
+                                            dpd2329_touch_frames = good;
+                                            dpd2329_touch_valid = nvt_frame_header_valid(frame) ? 1u : 0u;
+                                            if (nc >= 0) {
+                                                lastCnt = nc;
+                                                if (nc > 0) {
+                                                    lastX = contacts[0].x;
+                                                    lastY = contacts[0].y;
+                                                }
+                                                publish_contacts(contacts, nc);
+                                            }
+                                        } else {
+                                            bad++;
+                                        }
+                                    }
+                                } else {
+                                    bad++;
+                                }
+                                if (++logTick >= 500u) {
+                                    logTick = 0;
+                                    snprintf(msg, sizeof(msg),
+                                             "DPD2329-TS-POLL: p=%u ok=%u bad=%u ref=%d typ=%u cntr=%u mm=%d/%d nc=%d xy=%d,%d to=%u\n",
+                                             polls, good, bad, core->have_reference, lastType, lastCntr,
+                                             fMin, fMax, lastCnt, lastX, lastY, ctx.timeouts);
+                                    ts_log(msg);
+                                }
+                            }
+                        } else {
+                            ts_log("DPD2329-TS-POLL: alloc failed\n");
+                        }
+                        if (frame) IOFree(frame, NVT_THP_FRAME_LEN + 16);
+                        if (matrix) IOFree(matrix, NVT_NODES * sizeof(int16_t));
+                        if (core) IOFree(core, sizeof(struct nvt_touch_core));
+                    }
+                }
+            }
+            IOFree(const_cast<uint8_t *>(fwData), fwSize);
+        }
+    }
 
     IOFree(scratch, NVT_TRANSFER_LEN + 8);
     IOFree(rxbuf, NVT_READ_MAX + 8);
