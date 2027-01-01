@@ -85,7 +85,7 @@ jobs:
           ls -lh out/dpd2329/macos-27.3-26C5035r/dpd2329_macos/kernel/ || true
 
       - name: Build minimal bring-up FAT32 payload (kernel + ADT)
-        if: success()
+        if: success() && inputs.steps == 'kernel payload'
         continue-on-error: true
         working-directory: unixnu
         env:
