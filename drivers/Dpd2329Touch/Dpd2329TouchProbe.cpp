@@ -420,14 +420,73 @@ static void touch_probe_thread(void *, wait_result_t) {
 
                 if (drc == 0) {
                     struct nvt_fw_info info;
-                    int irc = nvt_start_scanning(&chip, &info);
+                    uint32_t doThp = 0;
+                    PE_parse_boot_argn("dpd2329-touch-thp", &doThp, sizeof(doThp));
+                    int irc = doThp ? nvt_start_scanning(&chip, &info) : nvt_get_fw_info(&chip, &info);
                     snprintf(msg, sizeof(msg),
-                             "DPD2329-TS-INFO: rc=%d ver=0x%02x type=0x%02x x=%u y=%u abs=%ux%u pid=0x%04x def=%d\n",
-                             irc, info.fw_ver, info.fw_type, info.x_num, info.y_num,
+                             "DPD2329-TS-INFO: rc=%d thp=%u ver=0x%02x type=0x%02x x=%u y=%u abs=%ux%u pid=0x%04x def=%d\n",
+                             irc, doThp, info.fw_ver, info.fw_type, info.x_num, info.y_num,
                              info.abs_x_max, info.abs_y_max, info.pid, info.defaulted);
                     ts_log(msg);
 
-                    if (doPoll == 1u) {
+                    // Dump raw event buffer (standard 65B Novatek coord packet + host cmd/reset/info)
+                    auto dump_hex = [&](const char *tag, uint32_t addr, size_t n) {
+                        uint8_t b[64];
+                        if (n > sizeof(b)) n = sizeof(b);
+                        int r = nvt_read(&chip, addr, b, n);
+                        char line[256];
+                        int at = snprintf(line, sizeof(line), "%s @0x%x rc=%d:", tag, addr, r);
+                        if (r == 0) {
+                            for (size_t i = 0; i < n && at < (int)sizeof(line) - 4; ++i) {
+                                at += snprintf(line + at, sizeof(line) - (size_t)at, " %02x", b[i]);
+                            }
+                        }
+                        if (at < (int)sizeof(line) - 2) {
+                            line[at++] = '\n';
+                            line[at] = '\0';
+                        }
+                        ts_log(line);
+                    };
+                    dump_hex("DPD2329-TS-RAW0", chip.map->event_buf, 32);
+                    dump_hex("DPD2329-TS-RAW1", chip.map->event_buf + 32, 32);
+                    dump_hex("DPD2329-TS-RAW2", chip.map->event_buf + 64, 32);
+                    dump_hex("DPD2329-TS-RAW3", chip.map->event_buf + 96, 32);
+                    dump_hex("DPD2329-TS-THPH", chip.map->event_buf + 256, 32);
+
+                    if (doPoll == 1u && doThp == 0u) {
+                        // Standard Novatek coordinate packet polling at event_buf (65 bytes).
+                        uint8_t prev[65] = {};
+                        uint8_t cur[65] = {};
+                        int init_r = nvt_read(&chip, chip.map->event_buf, prev, sizeof(prev));
+                        uint32_t polls = 0, changes = 0, logTick = 0;
+                        uint32_t irqLo = 0;
+                        while (true) {
+                            IOSleep(10);
+                            polls++;
+                            if (((rd32(gpio, GPIO_DIN0_REG) >> 4) & 1u) == 0u) irqLo++;
+                            int rr = nvt_read(&chip, chip.map->event_buf, cur, sizeof(cur));
+                            if (rr == 0 && (init_r != 0 || memcmp(cur, prev, sizeof(cur)) != 0)) {
+                                init_r = 0;
+                                memcpy(prev, cur, sizeof(cur));
+                                changes++;
+                                if (changes <= 8) {
+                                    snprintf(msg, sizeof(msg),
+                                             "DPD2329-TS-CHG: #%u irqLo=%u b=%02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x %02x\n",
+                                             changes, irqLo,
+                                             cur[0], cur[1], cur[2], cur[3], cur[4], cur[5],
+                                             cur[6], cur[7], cur[8], cur[9], cur[10], cur[11]);
+                                    ts_log(msg);
+                                }
+                            }
+                            if (++logTick >= 500u) {
+                                logTick = 0;
+                                snprintf(msg, sizeof(msg),
+                                         "DPD2329-TS-CPOLL: p=%u chg=%u irqLo=%u b0=%02x b1=%02x b60=%02x to=%u fb=%u\n",
+                                         polls, changes, irqLo, cur[0], cur[1], cur[60], ctx.timeouts, ctx.idle_fallbacks);
+                                ts_log(msg);
+                            }
+                        }
+                    } else if (doPoll == 1u) {
                         uint8_t *frame = reinterpret_cast<uint8_t *>(IOMalloc(NVT_THP_FRAME_LEN + 16));
                         int16_t *matrix = reinterpret_cast<int16_t *>(IOMalloc(NVT_NODES * sizeof(int16_t)));
                         struct nvt_touch_core *core = reinterpret_cast<struct nvt_touch_core *>(IOMalloc(sizeof(struct nvt_touch_core)));
