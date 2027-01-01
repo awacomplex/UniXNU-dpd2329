@@ -15,6 +15,7 @@
 #include <IOKit/IORegistryEntry.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSSharedPtr.h>
+#include <pexpert/pexpert.h>
 
 extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
 
@@ -41,8 +42,29 @@ constexpr uint32_t kRegL2PwrOnLo      = 0x1a0;
 constexpr uint32_t kRegShaderPresLo   = 0x100;
 constexpr uint32_t kRegTilerPresLo    = 0x110;
 constexpr uint32_t kRegCsfDoorbell0   = 0x80000;
+constexpr uint32_t kRegCsfDoorbell1   = 0x90000;
 constexpr uint32_t kRegAs0FaultExtLo  = 0x2438;
 constexpr uint32_t kRegAs0FaultExtHi  = 0x243c;
+
+// AS1 base = 0x2440
+constexpr uint32_t kAs1TranstabLo     = 0x2440;
+constexpr uint32_t kAs1TranstabHi     = 0x2444;
+constexpr uint32_t kAs1MemattrLo      = 0x2448;
+constexpr uint32_t kAs1MemattrHi      = 0x244c;
+constexpr uint32_t kAs1Command        = 0x2458;
+constexpr uint32_t kAs1FaultStatus    = 0x245c;
+constexpr uint32_t kAs1FaultAddrLo    = 0x2460;
+constexpr uint32_t kAs1FaultAddrHi    = 0x2464;
+constexpr uint32_t kAs1Status         = 0x2468;
+constexpr uint32_t kAs1TranscfgLo     = 0x2470;
+constexpr uint32_t kAs1TranscfgHi     = 0x2474;
+
+// Stage 3B-4 fixed VAs
+constexpr uint64_t kFwRbIoVa          = 0x04010000ULL; // AS0 NC: rb_in @ +0x000, rb_out @ +0x100
+constexpr uint64_t kFwSuspendVa       = 0x04020000ULL; // AS0 NC: CSG0 suspend buf (0x7000)
+constexpr uint32_t kFwSuspendSize     = 0x7000u;
+constexpr uint64_t kUserRbVa          = 0x10000000ULL; // AS1 NC: CSI0 ringbuf (0x1000)
+constexpr uint64_t kUserScratchVa     = 0x10002000ULL; // AS1 NC: GPU write target (0x1000)
 
 // GLB input req/ack bits (panthor_fw.h)
 constexpr uint32_t kGlbCfgProgTimer   = (1u << 1);
@@ -412,6 +434,30 @@ extern "C" void dpd2329_gpu_csf_boot(void) {
         pt.release();
         return;
     }
+
+    uint32_t runCs = 0;
+    PE_parse_boot_argn("dpd2329-gpu-cs", &runCs, sizeof(runCs));
+    DmaBuf fwRbIo, fwSusp;
+    if (runCs == 1u) {
+        if (!alloc_dma(4096u, fwRbIo) || !alloc_dma(kFwSuspendSize, fwSusp)) {
+            csf_log("DPD2329-CS: AS0 aux alloc failed\n");
+            pt.release();
+            return;
+        }
+        bool ok = pt.map4k(l0, kFwRbIoVa, fwRbIo.pa, true, false, false);
+        for (uint32_t off = 0; ok && off < kFwSuspendSize; off += 4096u) {
+            ok = pt.map4k(l0, kFwSuspendVa + off, fwSusp.pa + off, true, false, false);
+        }
+        if (!ok) {
+            csf_log("DPD2329-CS: AS0 aux map failed\n");
+            pt.release();
+            return;
+        }
+        snprintf(msg, sizeof(msg), "DPD2329-CS: AS0 aux rbio=%llx susp=%llx\n",
+                 static_cast<unsigned long long>(fwRbIo.pa),
+                 static_cast<unsigned long long>(fwSusp.pa));
+        csf_log(msg);
+    }
     pt.flushAll();
 
     // Configure AS0 (AArch64 4K, non-coherent WB PTW)
@@ -542,14 +588,176 @@ extern "C" void dpd2329_gpu_csf_boot(void) {
     csf_log(msg);
 
     // Dump CSG0 control iface at CSF_GROUP_CONTROL_OFFSET (0x1000) per panthor_fw.c
+    uint32_t csgInVa = 0, csgOutVa = 0, csgSuspSz = 0, csgCsi = 0, csgStride = 0;
     if (glbGNum > 0 && 0x1000u + 0x1cu <= sharedSec.size) {
         const uint8_t *c0 = sharedSec.va + 0x1000u;
         dcache_civac(c0, 32u);
+        csgInVa = u32le(c0 + 0x04);
+        csgOutVa = u32le(c0 + 0x08);
+        csgSuspSz = u32le(c0 + 0x0c);
+        csgCsi = u32le(c0 + 0x14);
+        csgStride = u32le(c0 + 0x18);
         snprintf(msg, sizeof(msg),
                  "DPD2329-CSF: CSG0 feat=%08x in=%08x out=%08x susp=0x%x/0x%x csi=%u stride=0x%x\n",
-                 u32le(c0 + 0x00), u32le(c0 + 0x04), u32le(c0 + 0x08),
-                 u32le(c0 + 0x0c), u32le(c0 + 0x10),
-                 u32le(c0 + 0x14), u32le(c0 + 0x18));
+                 u32le(c0 + 0x00), csgInVa, csgOutVa,
+                 csgSuspSz, u32le(c0 + 0x10), csgCsi, csgStride);
+        csf_log(msg);
+    }
+
+    // Stage 3B-4: AS1 + CSG0 + CSI0 command stream writing 0xdeadbeefcafebabe from GPU silicon
+    if (runCs == 1u && glbAcked && csgCsi > 0 && csgSuspSz <= kFwSuspendSize &&
+        csgInVa >= kCsfSharedVaStart && csgOutVa >= kCsfSharedVaStart &&
+        (csgInVa - kCsfSharedVaStart) + 0x60 <= sharedSec.size &&
+        (csgOutVa - kCsfSharedVaStart) + 0x30 <= sharedSec.size &&
+        0x1040u + 0x0cu <= sharedSec.size) {
+        const uint8_t *cs0Ctrl = sharedSec.va + 0x1040u;
+        dcache_civac(cs0Ctrl, 16u);
+        const uint32_t cs0Feat  = u32le(cs0Ctrl + 0x00);
+        const uint32_t cs0InVa  = u32le(cs0Ctrl + 0x04);
+        const uint32_t cs0OutVa = u32le(cs0Ctrl + 0x08);
+        snprintf(msg, sizeof(msg), "DPD2329-CS: CSI0 feat=%08x in=%08x out=%08x\n",
+                 cs0Feat, cs0InVa, cs0OutVa);
+        csf_log(msg);
+        if (cs0InVa < kCsfSharedVaStart || cs0OutVa < kCsfSharedVaStart ||
+            (cs0InVa - kCsfSharedVaStart) + 0x60 > sharedSec.size ||
+            (cs0OutVa - kCsfSharedVaStart) + 0x98 > sharedSec.size) {
+            csf_log("DPD2329-CS: CSI0 in/out VA out of bounds\n");
+            return;
+        }
+
+        // Build AS1 (user/compute VM) with ringbuf + scratch (NC)
+        PtAlloc pt1;
+        DmaBuf userRb, userScratch;
+        if (!pt1.init() || !alloc_dma(4096u, userRb) || !alloc_dma(4096u, userScratch)) {
+            csf_log("DPD2329-CS: AS1 alloc failed\n");
+            return;
+        }
+        uint64_t l01Pa = 0;
+        uint64_t *l01 = pt1.allocTable(l01Pa);
+        if (!l01 ||
+            !pt1.map4k(l01, kUserRbVa, userRb.pa, false, true, false) ||
+            !pt1.map4k(l01, kUserScratchVa, userScratch.pa, true, false, false)) {
+            csf_log("DPD2329-CS: AS1 map failed\n");
+            return;
+        }
+        pt1.flushAll();
+
+        // Emit 5 Mali v12 CSF instructions (Mesa src/panfrost/genxml/v12.xml)
+        uint64_t *cmds = reinterpret_cast<uint64_t *>(userRb.va);
+        cmds[0] = (1ULL  << 56) | (0ULL << 48) | kUserScratchVa;                     // MOVE48 r0:r1, scratch
+        cmds[1] = (2ULL  << 56) | (2ULL << 48) | 0xcafebabeULL;                      // MOVE32 r2, 0xcafebabe
+        cmds[2] = (2ULL  << 56) | (3ULL << 48) | 0xdeadbeefULL;                      // MOVE32 r3, 0xdeadbeef
+        cmds[3] = (52ULL << 56) | (0ULL << 40) | (2ULL << 32);                       // SYNC_SET64 [r0:r1], r2:r3, System
+        cmds[4] = (21ULL << 56) | (2ULL << 48) | (0ULL << 40) | (3ULL << 16) | 8ULL; // STORE_MULTIPLE [r0:r1+8], r2..r3
+        dcache_clean(userRb.va, 4096u);
+        dcache_clean(userScratch.va, 4096u);
+
+        // Enable AS1
+        wr32(mv, kAs1TranstabLo, static_cast<uint32_t>(l01Pa & 0xffffffffULL));
+        wr32(mv, kAs1TranstabHi, static_cast<uint32_t>(l01Pa >> 32));
+        wr32(mv, kAs1MemattrLo, static_cast<uint32_t>(kMemAttrVal & 0xffffffffULL));
+        wr32(mv, kAs1MemattrHi, static_cast<uint32_t>(kMemAttrVal >> 32));
+        wr32(mv, kAs1TranscfgLo, static_cast<uint32_t>(transcfg & 0xffffffffULL));
+        wr32(mv, kAs1TranscfgHi, static_cast<uint32_t>(transcfg >> 32));
+        wr32(mv, kAs1Command, kAsCmdUpdate);
+        unsigned a1p = 0;
+        for (; a1p < 200; ++a1p) {
+            if ((rd32(mv, kAs1Status) & 1u) == 0u) break;
+            IOSleep(1);
+        }
+        snprintf(msg, sizeof(msg), "DPD2329-CS: AS1 enabled l0=%llx rb=%llx sc=%llx polls=%u st=%x\n",
+                 static_cast<unsigned long long>(l01Pa),
+                 static_cast<unsigned long long>(userRb.pa),
+                 static_cast<unsigned long long>(userScratch.pa),
+                 a1p, rd32(mv, kAs1Status));
+        csf_log(msg);
+
+        // Program ringbuf_input (insert=40, extract=0)
+        auto wr64 = [](uint8_t *p, uint32_t off, uint64_t v) {
+            *reinterpret_cast<volatile uint64_t *>(p + off) = v;
+        };
+        auto wr32p = [](uint8_t *p, uint32_t off, uint32_t v) {
+            *reinterpret_cast<volatile uint32_t *>(p + off) = v;
+        };
+        wr64(fwRbIo.va, 0x00, 40ULL); // rb_in->insert = 5 * 8
+        wr64(fwRbIo.va, 0x08, 0ULL);  // rb_in->extract = 0
+        dcache_clean(fwRbIo.va, 4096u);
+
+        // Program CSI0 input
+        uint8_t *cs0In  = sharedSec.va + (cs0InVa  - kCsfSharedVaStart);
+        uint8_t *cs0Out = sharedSec.va + (cs0OutVa - kCsfSharedVaStart);
+        dcache_civac(cs0Out, 0x80u);
+        const uint32_t cs0AckPre = u32le(cs0Out + 0x00);
+        const uint32_t cs0Req = 1u | (1u << 4) | (1u << 8) | (1u << 10); // START | EXTRACT_EVT | IDLE_SYNC | IDLE_EMPTY
+        wr32p(cs0In, 0x04, (1u << 8) | 0u);  // config: doorbell=1, priority=0
+        wr32p(cs0In, 0x0c, 0xffffffffu);     // ack_irq_mask
+        wr64 (cs0In, 0x10, kUserRbVa);       // ringbuf_base (AS1 VA)
+        wr32p(cs0In, 0x18, 4096u);           // ringbuf_size
+        wr64 (cs0In, 0x30, kFwRbIoVa);       // ringbuf_input (AS0 VA)
+        wr64 (cs0In, 0x38, kFwRbIoVa + 256); // ringbuf_output (AS0 VA)
+        wr32p(cs0In, 0x00, cs0Req);
+        dcache_clean(cs0In, 0x80u);
+
+        // Program CSG0 input (AS1 = config 1, 12 cores, doorbell CSI0)
+        uint8_t *csgIn  = sharedSec.va + (csgInVa  - kCsfSharedVaStart);
+        uint8_t *csgOut = sharedSec.va + (csgOutVa - kCsfSharedVaStart);
+        dcache_civac(csgOut, 0x40u);
+        const uint32_t csgAckPre = u32le(csgOut + 0x00);
+        const uint32_t csgReq = 1u | (1u << 4); // CSG_STATE_START | CSG_ENDPOINT_CONFIG
+        wr32p(csgIn, 0x04, 0xffffffffu);                             // ack_irq_mask
+        wr32p(csgIn, 0x08, 1u);                                      // doorbell_req bit 0 (CSI0)
+        wr64 (csgIn, 0x20, static_cast<uint64_t>(shPres));           // allow_compute
+        wr64 (csgIn, 0x28, static_cast<uint64_t>(shPres));           // allow_fragment
+        wr32p(csgIn, 0x30, 1u);                                      // allow_other (tiler)
+        wr32p(csgIn, 0x34, 12u | (12u << 8) | (1u << 16) | (1u << 28)); // endpoint_req
+        wr64 (csgIn, 0x40, kFwSuspendVa);                            // suspend_buf (AS0 VA)
+        wr64 (csgIn, 0x48, 0ULL);                                    // protm_suspend_buf
+        wr32p(csgIn, 0x50, 1u);                                      // config = AS1
+        wr32p(csgIn, 0x00, csgReq);
+        dcache_clean(csgIn, 0x80u);
+
+        // Toggle GLB doorbell_req bit 0 (CSG0) and ring DB0 + DB1!
+        wrIn32(0x08, 1u);
+        dcache_clean(glbIn, 128u);
+        wr32(mv, kRegCsfDoorbell0, 1u);
+        wr32(mv, kRegCsfDoorbell1, 1u);
+
+        unsigned cp = 0;
+        uint64_t sc0 = 0, sc1 = 0, rbExt = 0;
+        uint32_t csgAckPost = csgAckPre, cs0AckPost = cs0AckPre;
+        for (; cp < 1000; ++cp) {
+            dcache_civac(userScratch.va, 64u);
+            dcache_civac(fwRbIo.va + 256, 64u);
+            dcache_civac(csgOut, 64u);
+            dcache_civac(cs0Out, 0xa0u);
+            sc0 = *reinterpret_cast<volatile uint64_t *>(userScratch.va + 0);
+            sc1 = *reinterpret_cast<volatile uint64_t *>(userScratch.va + 8);
+            rbExt = *reinterpret_cast<volatile uint64_t *>(fwRbIo.va + 256);
+            csgAckPost = u32le(csgOut + 0x00);
+            cs0AckPost = u32le(cs0Out + 0x00);
+            if (sc0 == 0xdeadbeefcafebabeULL && sc1 == 0xdeadbeefcafebabeULL) break;
+            IOSleep(1);
+        }
+
+        snprintf(msg, sizeof(msg),
+                 "DPD2329-CS: polls=%u ext=%llu sc0=%016llx sc1=%016llx csgAck=%08x cs0Ack=%08x\n",
+                 cp, static_cast<unsigned long long>(rbExt),
+                 static_cast<unsigned long long>(sc0),
+                 static_cast<unsigned long long>(sc1),
+                 csgAckPost, cs0AckPost);
+        csf_log(msg);
+        snprintf(msg, sizeof(msg),
+                 "DPD2329-CS: cs0 fault=%08x fatal=%08x finfo=%08x%08x cmdptr=%08x%08x blk=%x\n",
+                 u32le(cs0Out + 0x80), u32le(cs0Out + 0x84),
+                 u32le(cs0Out + 0x8c), u32le(cs0Out + 0x88),
+                 u32le(cs0Out + 0x44), u32le(cs0Out + 0x40),
+                 u32le(cs0Out + 0x60));
+        csf_log(msg);
+        snprintf(msg, sizeof(msg),
+                 "DPD2329-CS: jraw=%08x mraw=%08x as1f=%08x/%08x%08x sh=%08x\n",
+                 rd32(mv, kRegJobIntRawstat), rd32(mv, kRegMmuIntRawstat),
+                 rd32(mv, kAs1FaultStatus), rd32(mv, kAs1FaultAddrHi), rd32(mv, kAs1FaultAddrLo),
+                 rd32(mv, kRegShaderReadyLo));
         csf_log(msg);
     }
 
