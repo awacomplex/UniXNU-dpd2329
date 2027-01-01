@@ -20,6 +20,7 @@
 #include <pexpert/pexpert.h>
 
 extern "C" void dpd2329_pstore_puts(const char *s) __attribute__((weak_import));
+extern "C" void dpd2329_gpu_csf_boot(void) __attribute__((weak_import));
 
 namespace {
 
@@ -224,17 +225,16 @@ void run_gpu_probe(bool touchMali) {
     }
 }
 
-void run_gpu_wake(void) {
+bool run_gpu_wake(bool readMaliAfter) {
     char msg[224];
     auto mb   = map_pa(kGpuebMbox0Base, 0x280);
     auto mSnd = map_pa(kGpuebMbox0Send, 4);
     auto mSet = map_pa(kGpuebMbox0Set, 4);
     auto mClr = map_pa(kGpuebMbox0Clr, 4);
     auto mRcv = map_pa(kGpuebMbox0Recv, 4);
-    auto mali = map_pa(kMaliBasePa, 0x1000);
-    if (!mb || !mSnd || !mSet || !mClr || !mRcv || !mali) {
+    if (!mb || !mSnd || !mSet || !mClr || !mRcv) {
         perf_log("DPD2329-GPU-WAKE: map failed\n");
-        return;
+        return false;
     }
 
     uintptr_t mbv = mb->getVirtualAddress();
@@ -287,32 +287,45 @@ void run_gpu_wake(void) {
              rep[0], rep[1], rep[2], rep[3], rep[4], rep[5]);
     perf_log(msg);
 
+    if (!gotReply || rep[0] != kGpuFreqCmdPowerCtrl || rep[2] != 1u) {
+        perf_log("DPD2329-GPU-WAKE: power-on not confirmed, aborting Mali MMIO\n");
+        return false;
+    }
+
     IOSleep(20);
-    uintptr_t mv = mali->getVirtualAddress();
-    snprintf(msg, sizeof(msg),
-             "DPD2329-GPU-MALI: id=%08x l2=%08x shader_lo=%08x shader_hi=%08x mcu_st=%08x pwr=%08x\n",
-             mmio_read32(mv, 0x000), mmio_read32(mv, 0x004),
-             mmio_read32(mv, 0x100), mmio_read32(mv, 0x104),
-             mmio_read32(mv, 0x704), mmio_read32(mv, 0x710));
-    perf_log(msg);
+    if (readMaliAfter) {
+        if (auto mali = map_pa(kMaliBasePa, 0x1000)) {
+            uintptr_t mv = mali->getVirtualAddress();
+            snprintf(msg, sizeof(msg),
+                     "DPD2329-GPU-MALI: id=%08x l2=%08x shader_lo=%08x shader_hi=%08x mcu_st=%08x pwr=%08x\n",
+                     mmio_read32(mv, 0x000), mmio_read32(mv, 0x004),
+                     mmio_read32(mv, 0x100), mmio_read32(mv, 0x104),
+                     mmio_read32(mv, 0x704), mmio_read32(mv, 0x710));
+            perf_log(msg);
+        }
+    }
+    return true;
 }
 
 void perf_thread(void *, wait_result_t) {
     IOSleep(2000);
-    uint32_t doCpufreq = 0, doWrite = 0, doGpu = 0, doMali = 0, doWake = 0;
+    uint32_t doCpufreq = 0, doWrite = 0, doGpu = 0, doMali = 0, doWake = 0, doCsf = 0;
     PE_parse_boot_argn("dpd2329-cpufreq", &doCpufreq, sizeof(doCpufreq));
     PE_parse_boot_argn("dpd2329-cpufreq-write", &doWrite, sizeof(doWrite));
     PE_parse_boot_argn("dpd2329-gpu-probe", &doGpu, sizeof(doGpu));
     PE_parse_boot_argn("dpd2329-gpu-mmio", &doMali, sizeof(doMali));
     PE_parse_boot_argn("dpd2329-gpu-wake", &doWake, sizeof(doWake));
+    PE_parse_boot_argn("dpd2329-gpu-csf", &doCsf, sizeof(doCsf));
     if (doCpufreq == 1u) {
         run_cpufreq(doWrite == 1u);
     }
-    if (doGpu == 1u) {
+    if (doGpu == 1u && doWake != 1u && doCsf != 1u) {
         run_gpu_probe(doMali == 1u);
     }
-    if (doWake == 1u) {
-        run_gpu_wake();
+    if (doWake == 1u || doCsf == 1u) {
+        if (run_gpu_wake(doCsf != 1u) && doCsf == 1u && &dpd2329_gpu_csf_boot) {
+            dpd2329_gpu_csf_boot();
+        }
     }
     thread_terminate(current_thread());
 }
@@ -320,11 +333,12 @@ void perf_thread(void *, wait_result_t) {
 } // namespace
 
 extern "C" void dpd2329_perf_start(void) {
-    uint32_t doCpufreq = 0, doGpu = 0, doWake = 0;
+    uint32_t doCpufreq = 0, doGpu = 0, doWake = 0, doCsf = 0;
     PE_parse_boot_argn("dpd2329-cpufreq", &doCpufreq, sizeof(doCpufreq));
     PE_parse_boot_argn("dpd2329-gpu-probe", &doGpu, sizeof(doGpu));
     PE_parse_boot_argn("dpd2329-gpu-wake", &doWake, sizeof(doWake));
-    if (doCpufreq != 1u && doGpu != 1u && doWake != 1u) {
+    PE_parse_boot_argn("dpd2329-gpu-csf", &doCsf, sizeof(doCsf));
+    if (doCpufreq != 1u && doGpu != 1u && doWake != 1u && doCsf != 1u) {
         return;
     }
     if (__atomic_exchange_n(&gPerfStarted, 1, __ATOMIC_ACQ_REL) != 0) {
