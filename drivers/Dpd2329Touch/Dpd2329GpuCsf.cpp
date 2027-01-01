@@ -10,6 +10,7 @@
 
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceMemory.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IORegistryEntry.h>
 #include <libkern/c++/OSData.h>
@@ -145,7 +146,7 @@ static bool alloc_dma(size_t size, DmaBuf &out) {
     if (!aligned) aligned = 4096u;
     IOBufferMemoryDescriptor *md = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(
         kernel_task,
-        kIODirectionInOut | kIOMemoryPhysicallyContiguous,
+        static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryPhysicallyContiguous),
         aligned,
         0x000000fffffff000ULL); // 40-bit page-aligned DMA mask for Mali-G720
     if (!md) {
