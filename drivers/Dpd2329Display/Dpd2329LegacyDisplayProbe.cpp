@@ -433,8 +433,12 @@ void dpd2329_legacy_display_start(void) {
 
     extern void dpd2329_software_aes_start(void);
     extern void dpd2329_ethernet_start(void);
+    extern void dpd2329_touch_start(void) __attribute__((weak_import));
     dpd2329_software_aes_start();
     dpd2329_ethernet_start();
+    if (&dpd2329_touch_start) {
+        dpd2329_touch_start();
+    }
     {
         thread_t bth = nullptr;
         if (kernel_thread_start(busy_report_thread, nullptr, &bth) == KERN_SUCCESS) {
