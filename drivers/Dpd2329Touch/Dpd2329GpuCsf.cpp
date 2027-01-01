@@ -33,10 +33,22 @@ constexpr uint32_t kRegCsfId          = 0x01c;
 constexpr uint32_t kRegGpuIntRawstat  = 0x020;
 constexpr uint32_t kRegGpuIntClear    = 0x024;
 constexpr uint32_t kRegGpuCmd         = 0x030;
-constexpr uint32_t kRegShaderPresLo   = 0x100;
 constexpr uint32_t kRegL2PresLo       = 0x120;
 constexpr uint32_t kRegL2ReadyLo      = 0x160;
+constexpr uint32_t kRegShaderReadyLo  = 0x140;
+constexpr uint32_t kRegTilerReadyLo   = 0x150;
 constexpr uint32_t kRegL2PwrOnLo      = 0x1a0;
+constexpr uint32_t kRegShaderPresLo   = 0x100;
+constexpr uint32_t kRegTilerPresLo    = 0x110;
+constexpr uint32_t kRegCsfDoorbell0   = 0x80000;
+constexpr uint32_t kRegAs0FaultExtLo  = 0x2438;
+constexpr uint32_t kRegAs0FaultExtHi  = 0x243c;
+
+// GLB input req/ack bits (panthor_fw.h)
+constexpr uint32_t kGlbCfgProgTimer   = (1u << 1);
+constexpr uint32_t kGlbCfgAllocEn     = (1u << 2);
+constexpr uint32_t kGlbCfgPwrOffTimer = (1u << 3);
+constexpr uint32_t kGlbPing           = (1u << 8);
 constexpr uint32_t kRegCoherency      = 0x304;
 constexpr uint32_t kRegMcuControl     = 0x700;
 constexpr uint32_t kRegMcuStatus      = 0x704;
@@ -460,14 +472,85 @@ extern "C" void dpd2329_gpu_csf_boot(void) {
     const uint32_t glbGStr  = u32le(sharedSec.va + 0x14);
 
     snprintf(msg, sizeof(msg),
-             "DPD2329-CSF: MCU polls=%u st=%u jraw=%08x mraw=%08x graw=%08x af=%08x/%08x%08x\n",
+             "DPD2329-CSF: MCU polls=%u st=%u jraw=%08x mraw=%08x graw=%08x af=%08x/%08x%08x ext=%08x%08x\n",
              mp, mcuSt, jraw, rd32(mv, kRegMmuIntRawstat), rd32(mv, kRegGpuIntRawstat),
-             rd32(mv, kAs0FaultStatus), rd32(mv, kAs0FaultAddrHi), rd32(mv, kAs0FaultAddrLo));
+             rd32(mv, kAs0FaultStatus), rd32(mv, kAs0FaultAddrHi), rd32(mv, kAs0FaultAddrLo),
+             rd32(mv, kRegAs0FaultExtHi), rd32(mv, kRegAs0FaultExtLo));
     csf_log(msg);
     snprintf(msg, sizeof(msg),
              "DPD2329-CSF: GLB ver=%08x feat=%08x in=%08x out=%08x grp=%u stride=0x%x\n",
              glbVer, glbFeat, glbInVa, glbOutVa, glbGNum, glbGStr);
     csf_log(msg);
+
+    if (glbInVa < kCsfSharedVaStart || glbOutVa < kCsfSharedVaStart ||
+        (glbInVa - kCsfSharedVaStart) + 0x100 > sharedSec.size ||
+        (glbOutVa - kCsfSharedVaStart) + 0x100 > sharedSec.size) {
+        csf_log("DPD2329-CSF: GLB in/out VA out of bounds\n");
+        return;
+    }
+
+    // Clear initial boot interrupts and send GLB_PING + GLB_CFG_ALLOC_EN + timers
+    wr32(mv, kRegJobIntClear, 0xffffffffu);
+    wr32(mv, kRegMmuIntClear, 0xffffffffu);
+
+    uint8_t *glbIn  = sharedSec.va + (glbInVa  - kCsfSharedVaStart);
+    uint8_t *glbOut = sharedSec.va + (glbOutVa - kCsfSharedVaStart);
+    dcache_civac(glbOut, 64u);
+    const uint32_t outAckPre = u32le(glbOut + 0x00);
+    const uint32_t reqMask = kGlbCfgProgTimer | kGlbCfgAllocEn | kGlbCfgPwrOffTimer | kGlbPing;
+    const uint32_t nextReq = (outAckPre ^ reqMask) & reqMask;
+
+    auto wrIn32 = [&](uint32_t off, uint32_t val) {
+        *reinterpret_cast<volatile uint32_t *>(glbIn + off) = val;
+    };
+    wrIn32(0x04, reqMask);          // ack_irq_mask
+    wrIn32(0x10, 0x00010000u);      // progress_timer
+    wrIn32(0x14, 0x000f4240u);      // poweroff_timer (GPU counter)
+    wrIn32(0x18, shPres);           // core_en_mask lo (12 cores: 0x007700bb)
+    wrIn32(0x1c, 0u);               // core_en_mask hi
+    wrIn32(0x00, nextReq);          // req (toggle)
+    dcache_clean(glbIn, 128u);
+
+    wr32(mv, kRegCsfDoorbell0, 1u);
+
+    unsigned gp = 0;
+    uint32_t outAckPost = outAckPre;
+    uint32_t haltSt = 0;
+    bool glbAcked = false;
+    for (; gp < 500; ++gp) {
+        dcache_civac(glbOut, 64u);
+        outAckPost = u32le(glbOut + 0x00);
+        haltSt = u32le(glbOut + 0x10);
+        if ((outAckPost & reqMask) == nextReq) {
+            glbAcked = true;
+            break;
+        }
+        IOSleep(1);
+    }
+
+    snprintf(msg, sizeof(msg),
+             "DPD2329-CSF: GLB-PING ok=%u polls=%u req=%08x ack=%08x->%08x halt=%u jraw=%08x mraw=%08x\n",
+             glbAcked ? 1u : 0u, gp, nextReq, outAckPre, outAckPost, haltSt,
+             rd32(mv, kRegJobIntRawstat), rd32(mv, kRegMmuIntRawstat));
+    csf_log(msg);
+    snprintf(msg, sizeof(msg),
+             "DPD2329-CSF: READY sh=%08x/%08x ti=%08x/%08x l2=%08x/%08x mcu=%u\n",
+             rd32(mv, kRegShaderReadyLo), shPres,
+             rd32(mv, kRegTilerReadyLo), rd32(mv, kRegTilerPresLo),
+             rd32(mv, kRegL2ReadyLo), l2Pres,
+             rd32(mv, kRegMcuStatus));
+    csf_log(msg);
+
+    // Dump CSG0 control iface right after GLB control (0x20)
+    if (glbGNum > 0 && 0x20u + 0x20u <= sharedSec.size) {
+        const uint8_t *c0 = sharedSec.va + 0x20u;
+        dcache_civac(c0, 32u);
+        snprintf(msg, sizeof(msg),
+                 "DPD2329-CSF: CSG0 feat=%08x in=%08x out=%08x csi=%u stride=0x%x\n",
+                 u32le(c0 + 0x00), u32le(c0 + 0x04), u32le(c0 + 0x08),
+                 u32le(c0 + 0x0c), u32le(c0 + 0x10));
+        csf_log(msg);
+    }
 
     // Note: intentionally keep pages mapped & MCU alive during test; RGU resets cleanly on reboot.
     (void)nSecs;
